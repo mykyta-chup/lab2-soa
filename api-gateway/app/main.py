@@ -312,3 +312,61 @@ async def analytics_events():
 @app.get("/analytics/stats")
 async def analytics_stats():
     return await forward("analytics-service", "GET", "/analytics/stats")
+
+
+class LibraryFaultsIn(BaseModel):
+    dispatcher_crash_after_publish: bool = False
+
+
+class AnalyticsFaultIn(BaseModel):
+    mode: str
+
+
+@app.get("/library/sagas")
+async def library_sagas():
+    return await forward("library-service", "GET", "/library/sagas")
+
+
+@app.get("/library/sagas/{saga_id}")
+async def library_saga(saga_id: str):
+    return await forward("library-service", "GET", f"/library/sagas/{saga_id}")
+
+
+@app.get("/library/outbox")
+async def library_outbox():
+    return await forward("library-service", "GET", "/library/outbox")
+
+
+@app.get("/library/dead-letters")
+async def library_dead_letters():
+    return await forward("library-service", "GET", "/library/dead-letters")
+
+
+@app.post("/library/faults")
+async def library_faults(body: LibraryFaultsIn):
+    return await forward("library-service", "POST", "/library/faults", body.model_dump())
+
+
+@app.get("/ratings/entries")
+async def rating_entries():
+    return await forward("rating-service", "GET", "/ratings/entries")
+
+
+@app.get("/analytics/inbox")
+async def analytics_inbox():
+    return await forward("analytics-service", "GET", "/analytics/inbox")
+
+
+@app.get("/analytics/completions")
+async def analytics_completions():
+    return await forward("analytics-service", "GET", "/analytics/completions")
+
+
+@app.get("/analytics/faults")
+async def analytics_fault():
+    return await forward("analytics-service", "GET", "/analytics/faults")
+
+
+@app.post("/analytics/faults")
+async def analytics_set_fault(body: AnalyticsFaultIn):
+    return await forward("analytics-service", "POST", "/analytics/faults", body.model_dump())
