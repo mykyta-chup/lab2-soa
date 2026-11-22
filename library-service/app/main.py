@@ -1,22 +1,42 @@
 import os
 import socket
-from datetime import datetime, timezone
+import threading
+import uuid
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from app.discovery import next_url
-from app.producer import publish_event
+from app import db, saga
+from app.clients import ServiceError, call_service
+from common.messaging import LIBRARY_EXCHANGE
+from common.outbox import OutboxDispatcher, enqueue
 
 SERVICE = os.getenv("SERVICE_NAME", "library-service")
 INSTANCE = socket.gethostname()
+PRODUCER = f"{SERVICE}@{INSTANCE}"
 
-app = FastAPI(title="Library Service", version="1.0.0")
+_faults = {"dispatcher_crash_after_publish": False}
+_faults_lock = threading.Lock()
 
-items: dict[int, dict[str, Any]] = {}
-next_id = 1
+
+def _take_crash_fault() -> bool:
+    with _faults_lock:
+        armed = _faults["dispatcher_crash_after_publish"]
+        _faults["dispatcher_crash_after_publish"] = False
+        return armed
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    OutboxDispatcher(db.DSN, SERVICE, crash_hook=_take_crash_fault).start()
+    saga.start_background()
+    yield
+
+
+app = FastAPI(title="Library Service", version="2.0.0", lifespan=lifespan)
 
 
 class AddIn(BaseModel):
@@ -37,83 +57,57 @@ class ContributeIn(BaseModel):
     text: str
 
 
+class FaultsIn(BaseModel):
+    dispatcher_crash_after_publish: bool = False
+
+
 def instance_payload(**extra: Any) -> dict[str, Any]:
     return {"service": SERVICE, "instance": INSTANCE, **extra}
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _bearer(authorization: str | None) -> dict[str, str]:
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing bearer token")
-    return {"authorization": authorization}
-
-
-def call_service(
-    service_name: str,
-    method: str,
-    path: str,
-    json_body: dict | None = None,
-    headers: dict | None = None,
-) -> dict[str, Any]:
-    try:
-        url = next_url(service_name)
-    except LookupError:
-        raise HTTPException(status_code=503, detail=f"{service_name} is not registered in Consul")
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Discovery failed for {service_name}: {exc}")
-
-    print(f"[library] {method} {service_name} -> {url}{path}", flush=True)
-    try:
-        with httpx.Client(timeout=5) as client:
-            response = client.request(method, f"{url}{path}", json=json_body, headers=headers)
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"{service_name} call failed: {exc}")
-
-    try:
-        payload = response.json()
-    except Exception:
-        payload = {"detail": response.text}
-    if response.status_code >= 400:
-        detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
-        raise HTTPException(status_code=response.status_code, detail=detail)
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=502, detail=f"Unexpected response from {service_name}")
-    return payload
+def _http(exc: ServiceError) -> HTTPException:
+    return HTTPException(status_code=exc.status_code, detail=exc.detail)
 
 
 def require_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    return call_service("auth-service", "GET", "/auth/me", headers=_bearer(authorization))
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Missing bearer token")
+    try:
+        return call_service("auth-service", "GET", "/auth/me",
+                            headers={"authorization": authorization})
+    except ServiceError as exc:
+        raise _http(exc)
 
 
-def _owned_item(item_id: int, user_id: int) -> dict[str, Any]:
-    item = items.get(item_id)
-    if item is None or item["user_id"] != user_id:
+def _public(item: dict[str, Any]) -> dict[str, Any]:
+    out = dict(item)
+    out["hours_played"] = float(out["hours_played"])
+    for key in ("added_at", "updated_at"):
+        if out.get(key) is not None:
+            out[key] = out[key].isoformat()
+    return out
+
+
+def _owned_item(cur, item_id: int, user_id: int, lock: bool = False) -> dict[str, Any]:
+    cur.execute(
+        "SELECT * FROM library_items WHERE id = %s AND user_id = %s" + (" FOR UPDATE" if lock else ""),
+        (item_id, user_id),
+    )
+    item = cur.fetchone()
+    if item is None:
         raise HTTPException(status_code=404, detail="Library item not found")
     return item
 
 
-def _emit(event_name: str, item: dict[str, Any]) -> None:
-    event = {
-        "event": event_name,
-        "occurred_at": _now(),
-        "producer": f"{SERVICE}@{INSTANCE}",
-        "user_id": item["user_id"],
-        "item_id": item["id"],
-        "game_id": item["game_id"],
-        "title": item["title"],
-        "developer": item["developer"],
-        "genre": item["genre"],
-        "status": item["status"],
-        "hours_played": item["hours_played"],
-        "rating": item["rating"],
-    }
-    try:
-        publish_event(event)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Failed to publish {event_name}: {exc}")
+def _emit(cur, event_type: str, item: dict[str, Any], **extra: Any) -> str:
+    return enqueue(
+        cur,
+        event_type=event_type,
+        exchange=LIBRARY_EXCHANGE,
+        routing_key=event_type,
+        payload={**saga.event_payload(item, PRODUCER), **extra},
+        aggregate_id=item["id"],
+    )
 
 
 @app.middleware("http")
@@ -141,94 +135,171 @@ def contribute(body: ContributeIn):
 
 @app.post("/library/items", status_code=201)
 def add_item(body: AddIn, user: dict[str, Any] = Depends(require_user)):
-    global next_id
-    game = call_service("metadata-service", "GET", f"/games/{body.game_id}")
-    duplicate = any(
-        item["user_id"] == user["user_id"] and item["game_id"] == body.game_id
-        for item in items.values()
-    )
-    if duplicate:
-        raise HTTPException(status_code=409, detail="Game is already in the library")
-
-    item = {
-        "id": next_id,
-        "user_id": user["user_id"],
-        "game_id": game["game_id"],
-        "title": game["title"],
-        "developer": game["developer"],
-        "genre": game["genre"],
-        "platform": game["platform"],
-        "status": "Planned",
-        "hours_played": 0,
-        "rating": None,
-        "added_at": _now(),
-    }
-    items[next_id] = item
-    next_id += 1
     try:
-        _emit("library.game-added", item)
-    except HTTPException:
-        del items[item["id"]]
-        raise
-    return instance_payload(item=item, event_published=True)
+        game = call_service("metadata-service", "GET", f"/games/{body.game_id}")
+    except ServiceError as exc:
+        raise _http(exc)
+    with db.transaction() as cur:
+        cur.execute(
+            """
+            INSERT INTO library_items (user_id, game_id, title, developer, genre, platform, status)
+            VALUES (%s, %s, %s, %s, %s, %s, 'Planned')
+            ON CONFLICT (user_id, game_id) DO NOTHING
+            RETURNING *
+            """,
+            (user["user_id"], game["game_id"], game["title"], game["developer"],
+             game["genre"], game["platform"]),
+        )
+        item = cur.fetchone()
+        if item is None:
+            raise HTTPException(status_code=409, detail="Game is already in the library")
+        message_id = _emit(cur, "library.game-added", item)
+    return instance_payload(item=_public(item), outbox_message_id=message_id)
 
 
 @app.get("/library/me")
 def my_library(user: dict[str, Any] = Depends(require_user)):
-    owned = [item for item in items.values() if item["user_id"] == user["user_id"]]
-    return instance_payload(user_id=user["user_id"], items=owned, total=len(owned))
+    items = db.query("SELECT * FROM library_items WHERE user_id = %s ORDER BY id", (user["user_id"],))
+    return instance_payload(user_id=user["user_id"], items=[_public(i) for i in items],
+                            total=len(items))
 
 
 @app.patch("/library/items/{item_id}")
-def update_progress(
-    item_id: int,
-    body: ProgressIn,
-    user: dict[str, Any] = Depends(require_user),
-):
-    item = _owned_item(item_id, user["user_id"])
-    if item["status"] == "Completed":
-        raise HTTPException(status_code=409, detail="Completed game progress is closed")
-    if body.status is not None:
-        item["status"] = body.status
-    if body.hours_played is not None:
-        item["hours_played"] = body.hours_played
-    _emit("library.progress-updated", item)
-    return instance_payload(item=item, event_published=True)
+def update_progress(item_id: int, body: ProgressIn, user: dict[str, Any] = Depends(require_user)):
+    with db.transaction() as cur:
+        item = _owned_item(cur, item_id, user["user_id"])
+        if item["status"] in ("Completed", "Completing"):
+            raise HTTPException(status_code=409, detail=f"Item is {item['status']}, progress is closed")
+        cur.execute(
+            """
+            UPDATE library_items
+            SET status = COALESCE(%s, status), hours_played = COALESCE(%s, hours_played),
+                version = version + 1, updated_at = now()
+            WHERE id = %s AND version = %s
+            RETURNING *
+            """,
+            (body.status, body.hours_played, item_id, item["version"]),
+        )
+        updated = cur.fetchone()
+        if updated is None:
+            raise HTTPException(status_code=409, detail="Item was modified concurrently, retry")
+        message_id = _emit(cur, "library.progress-updated", updated)
+    return instance_payload(item=_public(updated), outbox_message_id=message_id)
 
 
-@app.post("/library/items/{item_id}/complete")
-def complete_item(
-    item_id: int,
-    body: CompleteIn,
-    user: dict[str, Any] = Depends(require_user),
-):
-    item = _owned_item(item_id, user["user_id"])
-    if body.hours_played is not None:
-        item["hours_played"] = body.hours_played
-    rating = call_service(
-        "rating-service",
-        "POST",
-        "/ratings",
-        json_body={
-            "user_id": user["user_id"],
-            "game_id": item["game_id"],
-            "title": item["title"],
-            "developer": item["developer"],
-            "genre": item["genre"],
-            "rating": body.rating,
-        },
+@app.post("/library/items/{item_id}/complete", status_code=202)
+def complete_item(item_id: int, body: CompleteIn, user: dict[str, Any] = Depends(require_user)):
+    with db.transaction() as cur:
+        item = _owned_item(cur, item_id, user["user_id"])
+    if item["status"] in ("Completed", "Completing"):
+        raise HTTPException(status_code=409, detail=f"Item is already {item['status']}")
+
+    saga_id = str(uuid.uuid4())
+    hours = body.hours_played if body.hours_played is not None else float(item["hours_played"])
+
+    try:
+        rating = call_service(
+            "rating-service", "POST", "/ratings",
+            json_body={
+                "saga_id": saga_id,
+                "user_id": item["user_id"],
+                "game_id": item["game_id"],
+                "title": item["title"],
+                "developer": item["developer"],
+                "genre": item["genre"],
+                "rating": body.rating,
+            },
+        )
+    except ServiceError as exc:
+        raise _http(exc)
+
+    try:
+        with db.transaction() as cur:
+            cur.execute(
+                """
+                UPDATE library_items
+                SET status = 'Completing', hours_played = %s, rating = %s,
+                    version = version + 1, updated_at = now()
+                WHERE id = %s AND version = %s
+                RETURNING *
+                """,
+                (hours, body.rating, item_id, item["version"]),
+            )
+            updated = cur.fetchone()
+            if updated is None:
+                raise HTTPException(status_code=409, detail="Item was modified concurrently, retry")
+            saga.start(cur, saga_id, item, updated, PRODUCER)
+    except Exception:
+        try:
+            call_service("rating-service", "POST", f"/ratings/saga/{saga_id}/cancel")
+        except ServiceError as exc:
+            print(f"[library] could not cancel rating for {saga_id}: {exc}", flush=True)
+        raise
+
+    return instance_payload(
+        saga_id=saga_id,
+        saga_state="AWAITING_CONSUMER",
+        item=_public(updated),
+        rating=rating,
+        timeout_seconds=saga.SAGA_TIMEOUT_SECONDS,
     )
-    item["status"] = "Completed"
-    item["rating"] = body.rating
-    _emit("library.game-completed", item)
-    return instance_payload(item=item, rating=rating, event_published=True)
 
 
 @app.delete("/library/items/{item_id}")
 def remove_item(item_id: int, user: dict[str, Any] = Depends(require_user)):
-    item = _owned_item(item_id, user["user_id"])
-    removed = dict(item)
-    removed["status"] = "Removed"
-    del items[item_id]
-    _emit("library.game-removed", removed)
-    return instance_payload(removed=removed, event_published=True)
+    with db.transaction() as cur:
+        item = _owned_item(cur, item_id, user["user_id"], lock=True)
+        if item["status"] == "Completing":
+            raise HTTPException(status_code=409, detail="Completion saga is still running")
+        cur.execute("DELETE FROM library_items WHERE id = %s", (item_id,))
+        removed = {**item, "status": "Removed"}
+        message_id = _emit(cur, "library.game-removed", removed)
+    return instance_payload(removed=_public(removed), outbox_message_id=message_id)
+
+
+def _rows(sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+    rows = db.query(sql, params)
+    for row in rows:
+        for key, value in list(row.items()):
+            if hasattr(value, "isoformat"):
+                row[key] = value.isoformat()
+            elif isinstance(value, uuid.UUID):
+                row[key] = str(value)
+            elif key == "hours_played" and value is not None:
+                row[key] = float(value)
+    return rows
+
+
+@app.get("/library/sagas")
+def list_sagas():
+    return instance_payload(items=_rows("SELECT * FROM sagas ORDER BY created_at"))
+
+
+@app.get("/library/sagas/{saga_id}")
+def get_saga(saga_id: uuid.UUID):
+    sagas = _rows("SELECT * FROM sagas WHERE saga_id = %s", (saga_id,))
+    if not sagas:
+        raise HTTPException(status_code=404, detail="Saga not found")
+    log = _rows("SELECT from_state, to_state, note, logged_at FROM saga_log WHERE saga_id = %s ORDER BY id",
+                (saga_id,))
+    return instance_payload(saga=sagas[0], log=log)
+
+
+@app.get("/library/outbox")
+def list_outbox():
+    return instance_payload(items=_rows(
+        "SELECT id, event_type, saga_id, status, attempts, last_error, created_at, published_at "
+        "FROM outbox ORDER BY created_at"))
+
+
+@app.get("/library/dead-letters")
+def list_dead_letters():
+    return instance_payload(items=_rows("SELECT * FROM dead_letters ORDER BY received_at"))
+
+
+@app.post("/library/faults")
+def set_faults(body: FaultsIn):
+    with _faults_lock:
+        _faults["dispatcher_crash_after_publish"] = body.dispatcher_crash_after_publish
+        current = dict(_faults)
+    return instance_payload(faults=current)
