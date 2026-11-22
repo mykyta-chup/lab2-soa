@@ -2,7 +2,9 @@ import os
 import socket
 from typing import Any
 
-from fastapi import FastAPI
+import threading
+
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 SERVICE = os.getenv("SERVICE_NAME", "rating-service")
@@ -11,9 +13,11 @@ INSTANCE = socket.gethostname()
 app = FastAPI(title="Rating Service", version="1.0.0")
 
 entries: list[dict[str, Any]] = []
+lock = threading.Lock()
 
 
 class RatingIn(BaseModel):
+    saga_id: str | None = None
     user_id: int
     game_id: int
     title: str
@@ -30,9 +34,21 @@ def instance_payload(**extra: Any) -> dict[str, Any]:
     return {"service": SERVICE, "instance": INSTANCE, **extra}
 
 
+def _confirmed() -> list[dict[str, Any]]:
+    with lock:
+        return [e for e in entries if e["state"] == "CONFIRMED"]
+
+
+def _by_saga(saga_id: str) -> dict[str, Any]:
+    for entry in entries:
+        if entry["saga_id"] == saga_id:
+            return entry
+    raise HTTPException(status_code=404, detail="No rating for this saga")
+
+
 def _average(group: str) -> list[dict[str, Any]]:
     buckets: dict[str, list[int]] = {}
-    for entry in entries:
+    for entry in _confirmed():
         buckets.setdefault(entry[group], []).append(entry["rating"])
     result = []
     for name, values in sorted(buckets.items()):
@@ -72,15 +88,49 @@ def contribute(body: ContributeIn):
 @app.post("/ratings", status_code=201)
 def add_rating(body: RatingIn):
     record = body.model_dump()
-    entries.append(record)
-    print(f"[rating] stored rating {record['rating']} for {record['title']}", flush=True)
+    record["state"] = "PENDING" if body.saga_id else "CONFIRMED"
+    with lock:
+        if body.saga_id and any(e["saga_id"] == body.saga_id for e in entries):
+            existing = _by_saga(body.saga_id)
+            return instance_payload(**existing, stored=False)
+        entries.append(record)
+    print(f"[rating] {record['state']} rating {record['rating']} for {record['title']}"
+          + (f" (saga {body.saga_id})" if body.saga_id else ""), flush=True)
     return instance_payload(**record, stored=True)
+
+
+@app.post("/ratings/saga/{saga_id}/confirm")
+def confirm_rating(saga_id: str):
+    with lock:
+        entry = _by_saga(saga_id)
+        if entry["state"] == "CANCELLED":
+            raise HTTPException(status_code=409, detail="Rating was already cancelled")
+        entry["state"] = "CONFIRMED"
+    print(f"[rating] CONFIRMED rating {entry['rating']} for {entry['title']} (saga {saga_id})", flush=True)
+    return instance_payload(**entry)
+
+
+@app.post("/ratings/saga/{saga_id}/cancel")
+def cancel_rating(saga_id: str):
+    with lock:
+        entry = _by_saga(saga_id)
+        if entry["state"] == "CONFIRMED":
+            raise HTTPException(status_code=409, detail="Rating is already confirmed")
+        entry["state"] = "CANCELLED"
+    print(f"[rating] CANCELLED rating {entry['rating']} for {entry['title']} (saga {saga_id})", flush=True)
+    return instance_payload(**entry)
+
+
+@app.get("/ratings/entries")
+def list_entries():
+    with lock:
+        return instance_payload(items=list(entries))
 
 
 @app.get("/ratings/games")
 def game_ratings():
     buckets: dict[int, dict[str, Any]] = {}
-    for entry in entries:
+    for entry in _confirmed():
         bucket = buckets.setdefault(
             entry["game_id"],
             {"game_id": entry["game_id"], "title": entry["title"], "ratings": []},
