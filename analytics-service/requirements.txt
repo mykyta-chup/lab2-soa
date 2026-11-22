@@ -3,3 +3,4 @@ uvicorn
 httpx
 requests
 pika
+psycopg[binary]>=3.2
