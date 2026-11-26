@@ -1,8 +1,16 @@
 from typing import Any
 
+import os
+
 import httpx
 
 from app.discovery import next_url
+from common.security import ServiceToken
+
+SERVICE_TOKEN = ServiceToken(
+    os.getenv("OIDC_CLIENT_ID", "library-service"),
+    os.getenv("OIDC_CLIENT_SECRET", "library-service-secret"),
+)
 
 
 class ServiceError(Exception):
@@ -26,6 +34,12 @@ def call_service(
         raise ServiceError(503, f"{service_name} is not registered in Consul")
     except Exception as exc:
         raise ServiceError(503, f"Discovery failed for {service_name}: {exc}")
+
+    if headers is None:
+        try:
+            headers = SERVICE_TOKEN.header()
+        except httpx.HTTPError as exc:
+            raise ServiceError(503, f"Could not get a service token: {exc!r}")
 
     print(f"[library] {method} {service_name} -> {url}{path}", flush=True)
     try:

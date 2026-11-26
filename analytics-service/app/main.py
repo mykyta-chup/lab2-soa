@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import pika
 import psycopg
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from pydantic import BaseModel
 
 from app import db
@@ -22,8 +22,11 @@ from common.messaging import (
     declare_topology,
 )
 from common.outbox import OutboxDispatcher, enqueue
+from common.security import require_scope
 
 SERVICE = os.getenv("SERVICE_NAME", "analytics-service")
+READ = [Depends(require_scope("analytics:read"))]
+ADMIN = [Depends(require_scope("ops:admin"))]
 INSTANCE = socket.gethostname()
 CONSUMER = f"{SERVICE}@{INSTANCE}"
 RETRY_PAUSE_SECONDS = 1.0
@@ -189,36 +192,36 @@ def _rows(sql: str) -> list[dict[str, Any]]:
     return rows
 
 
-@app.get("/analytics/events")
+@app.get("/analytics/events", dependencies=READ)
 def list_events():
     items = _rows("SELECT * FROM activity ORDER BY id")
     return instance_payload(items=items, total=len(items))
 
 
-@app.get("/analytics/stats")
+@app.get("/analytics/stats", dependencies=READ)
 def stats():
     by_event = {r["event_type"]: r["n"] for r in db.query(
         "SELECT event_type, count(*) AS n FROM activity GROUP BY event_type ORDER BY event_type")}
     return instance_payload(total=sum(by_event.values()), by_event=by_event)
 
 
-@app.get("/analytics/inbox")
+@app.get("/analytics/inbox", dependencies=READ)
 def inbox():
     items = _rows("SELECT * FROM inbox ORDER BY processed_at")
     return instance_payload(items=items, total=len(items))
 
 
-@app.get("/analytics/completions")
+@app.get("/analytics/completions", dependencies=READ)
 def completions():
     return instance_payload(items=_rows("SELECT * FROM completions ORDER BY recorded_at"))
 
 
-@app.get("/analytics/faults")
+@app.get("/analytics/faults", dependencies=ADMIN)
 def get_fault():
     return instance_payload(mode=db.current_fault())
 
 
-@app.post("/analytics/faults")
+@app.post("/analytics/faults", dependencies=ADMIN)
 def set_fault(body: FaultIn):
     db.set_fault(body.mode)
     log(f"fault mode set to '{body.mode}'")

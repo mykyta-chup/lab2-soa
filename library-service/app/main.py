@@ -5,13 +5,14 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from app import db, saga
 from app.clients import ServiceError, call_service
 from common.messaging import LIBRARY_EXCHANGE
 from common.outbox import OutboxDispatcher, enqueue
+from common.security import require_scope
 
 SERVICE = os.getenv("SERVICE_NAME", "library-service")
 INSTANCE = socket.gethostname()
@@ -69,14 +70,30 @@ def _http(exc: ServiceError) -> HTTPException:
     return HTTPException(status_code=exc.status_code, detail=exc.detail)
 
 
-def require_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Missing bearer token")
-    try:
-        return call_service("auth-service", "GET", "/auth/me",
-                            headers={"authorization": authorization})
-    except ServiceError as exc:
-        raise _http(exc)
+def _local_user(claims: dict[str, Any]) -> dict[str, Any]:
+    username = claims.get("preferred_username")
+    with db.transaction() as cur:
+        cur.execute(
+            """
+            INSERT INTO user_accounts (subject, username) VALUES (%s, %s)
+            ON CONFLICT (subject) DO UPDATE SET username = EXCLUDED.username
+            RETURNING id
+            """,
+            (claims["sub"], username),
+        )
+        user_id = cur.fetchone()["id"]
+    return {"user_id": user_id, "subject": claims["sub"], "username": username}
+
+
+def reader(claims: dict[str, Any] = Depends(require_scope("library:read"))) -> dict[str, Any]:
+    return _local_user(claims)
+
+
+def writer(claims: dict[str, Any] = Depends(require_scope("library:write"))) -> dict[str, Any]:
+    return _local_user(claims)
+
+
+ADMIN = [Depends(require_scope("ops:admin"))]
 
 
 def _public(item: dict[str, Any]) -> dict[str, Any]:
@@ -134,7 +151,7 @@ def contribute(body: ContributeIn):
 
 
 @app.post("/library/items", status_code=201)
-def add_item(body: AddIn, user: dict[str, Any] = Depends(require_user)):
+def add_item(body: AddIn, user: dict[str, Any] = Depends(writer)):
     try:
         game = call_service("metadata-service", "GET", f"/games/{body.game_id}")
     except ServiceError as exc:
@@ -158,14 +175,14 @@ def add_item(body: AddIn, user: dict[str, Any] = Depends(require_user)):
 
 
 @app.get("/library/me")
-def my_library(user: dict[str, Any] = Depends(require_user)):
+def my_library(user: dict[str, Any] = Depends(reader)):
     items = db.query("SELECT * FROM library_items WHERE user_id = %s ORDER BY id", (user["user_id"],))
     return instance_payload(user_id=user["user_id"], items=[_public(i) for i in items],
                             total=len(items))
 
 
 @app.patch("/library/items/{item_id}")
-def update_progress(item_id: int, body: ProgressIn, user: dict[str, Any] = Depends(require_user)):
+def update_progress(item_id: int, body: ProgressIn, user: dict[str, Any] = Depends(writer)):
     with db.transaction() as cur:
         item = _owned_item(cur, item_id, user["user_id"])
         if item["status"] in ("Completed", "Completing"):
@@ -188,7 +205,7 @@ def update_progress(item_id: int, body: ProgressIn, user: dict[str, Any] = Depen
 
 
 @app.post("/library/items/{item_id}/complete", status_code=202)
-def complete_item(item_id: int, body: CompleteIn, user: dict[str, Any] = Depends(require_user)):
+def complete_item(item_id: int, body: CompleteIn, user: dict[str, Any] = Depends(writer)):
     with db.transaction() as cur:
         item = _owned_item(cur, item_id, user["user_id"])
     if item["status"] in ("Completed", "Completing"):
@@ -247,7 +264,7 @@ def complete_item(item_id: int, body: CompleteIn, user: dict[str, Any] = Depends
 
 
 @app.delete("/library/items/{item_id}")
-def remove_item(item_id: int, user: dict[str, Any] = Depends(require_user)):
+def remove_item(item_id: int, user: dict[str, Any] = Depends(writer)):
     with db.transaction() as cur:
         item = _owned_item(cur, item_id, user["user_id"], lock=True)
         if item["status"] == "Completing":
@@ -271,34 +288,34 @@ def _rows(sql: str, params: tuple = ()) -> list[dict[str, Any]]:
     return rows
 
 
-@app.get("/library/sagas")
+@app.get("/library/sagas", dependencies=ADMIN)
 def list_sagas():
     return instance_payload(items=_rows("SELECT * FROM sagas ORDER BY created_at"))
 
 
 @app.get("/library/sagas/{saga_id}")
-def get_saga(saga_id: uuid.UUID):
+def get_saga(saga_id: uuid.UUID, user: dict[str, Any] = Depends(reader)):
     sagas = _rows("SELECT * FROM sagas WHERE saga_id = %s", (saga_id,))
-    if not sagas:
+    if not sagas or sagas[0]["user_id"] != user["user_id"]:
         raise HTTPException(status_code=404, detail="Saga not found")
     log = _rows("SELECT from_state, to_state, note, logged_at FROM saga_log WHERE saga_id = %s ORDER BY id",
                 (saga_id,))
     return instance_payload(saga=sagas[0], log=log)
 
 
-@app.get("/library/outbox")
+@app.get("/library/outbox", dependencies=ADMIN)
 def list_outbox():
     return instance_payload(items=_rows(
         "SELECT id, event_type, saga_id, status, attempts, last_error, created_at, published_at "
         "FROM outbox ORDER BY created_at"))
 
 
-@app.get("/library/dead-letters")
+@app.get("/library/dead-letters", dependencies=ADMIN)
 def list_dead_letters():
     return instance_payload(items=_rows("SELECT * FROM dead_letters ORDER BY received_at"))
 
 
-@app.post("/library/faults")
+@app.post("/library/faults", dependencies=ADMIN)
 def set_faults(body: FaultsIn):
     with _faults_lock:
         _faults["dispatcher_crash_after_publish"] = body.dispatcher_crash_after_publish

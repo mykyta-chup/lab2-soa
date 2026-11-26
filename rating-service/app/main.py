@@ -4,10 +4,14 @@ from typing import Any
 
 import threading
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from common.security import require_scope
+
 SERVICE = os.getenv("SERVICE_NAME", "rating-service")
+READ = [Depends(require_scope("ratings:read"))]
+WRITE = [Depends(require_scope("ratings:write"))]
 INSTANCE = socket.gethostname()
 
 app = FastAPI(title="Rating Service", version="1.0.0")
@@ -85,7 +89,7 @@ def contribute(body: ContributeIn):
     return instance_payload(text=f"{body.text} -> {note}", protocol="HTTP", appended=note)
 
 
-@app.post("/ratings", status_code=201)
+@app.post("/ratings", status_code=201, dependencies=WRITE)
 def add_rating(body: RatingIn):
     record = body.model_dump()
     record["state"] = "PENDING" if body.saga_id else "CONFIRMED"
@@ -99,7 +103,7 @@ def add_rating(body: RatingIn):
     return instance_payload(**record, stored=True)
 
 
-@app.post("/ratings/saga/{saga_id}/confirm")
+@app.post("/ratings/saga/{saga_id}/confirm", dependencies=WRITE)
 def confirm_rating(saga_id: str):
     with lock:
         entry = _by_saga(saga_id)
@@ -110,7 +114,7 @@ def confirm_rating(saga_id: str):
     return instance_payload(**entry)
 
 
-@app.post("/ratings/saga/{saga_id}/cancel")
+@app.post("/ratings/saga/{saga_id}/cancel", dependencies=WRITE)
 def cancel_rating(saga_id: str):
     with lock:
         entry = _by_saga(saga_id)
@@ -121,13 +125,13 @@ def cancel_rating(saga_id: str):
     return instance_payload(**entry)
 
 
-@app.get("/ratings/entries")
+@app.get("/ratings/entries", dependencies=READ)
 def list_entries():
     with lock:
         return instance_payload(items=list(entries))
 
 
-@app.get("/ratings/games")
+@app.get("/ratings/games", dependencies=READ)
 def game_ratings():
     buckets: dict[int, dict[str, Any]] = {}
     for entry in _confirmed():
@@ -150,11 +154,11 @@ def game_ratings():
     return instance_payload(items=items)
 
 
-@app.get("/ratings/genres")
+@app.get("/ratings/genres", dependencies=READ)
 def genre_ratings():
     return instance_payload(items=_average("genre"))
 
 
-@app.get("/ratings/developers")
+@app.get("/ratings/developers", dependencies=READ)
 def developer_ratings():
     return instance_payload(items=_average("developer"))
