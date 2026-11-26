@@ -3,3 +3,4 @@ uvicorn
 httpx
 requests
 pika
+pyjwt[crypto]>=2.10

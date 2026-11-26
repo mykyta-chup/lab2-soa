@@ -4,3 +4,4 @@ httpx
 requests
 pika
 psycopg[binary]>=3.2
+pyjwt[crypto]>=2.10
