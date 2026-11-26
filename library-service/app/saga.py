@@ -99,7 +99,7 @@ def start(
         "INSERT INTO saga_log (saga_id, from_state, to_state, note) VALUES (%s, NULL, %s, %s)",
         (saga_id, "AWAITING_CONSUMER", "rating reserved, item Completing, event in outbox"),
     )
-    enqueue(
+    message_id = enqueue(
         cur,
         event_type="library.game-completed",
         exchange=LIBRARY_EXCHANGE,
@@ -111,7 +111,7 @@ def start(
     )
     log(f"{saga_id} started for item {after['id']} ({after['title']}), "
         f"timeout {SAGA_TIMEOUT_SECONDS}s")
-    return saga_id
+    return message_id
 
 
 def on_reply(body: dict[str, Any]) -> None:

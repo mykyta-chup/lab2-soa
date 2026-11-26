@@ -228,7 +228,7 @@ def complete_item(item_id: int, body: CompleteIn, user: dict[str, Any] = Depends
             updated = cur.fetchone()
             if updated is None:
                 raise HTTPException(status_code=409, detail="Item was modified concurrently, retry")
-            saga.start(cur, saga_id, item, updated, PRODUCER)
+            message_id = saga.start(cur, saga_id, item, updated, PRODUCER)
     except Exception:
         try:
             call_service("rating-service", "POST", f"/ratings/saga/{saga_id}/cancel")
@@ -239,6 +239,7 @@ def complete_item(item_id: int, body: CompleteIn, user: dict[str, Any] = Depends
     return instance_payload(
         saga_id=saga_id,
         saga_state="AWAITING_CONSUMER",
+        outbox_message_id=message_id,
         item=_public(updated),
         rating=rating,
         timeout_seconds=saga.SAGA_TIMEOUT_SECONDS,
