@@ -1,9 +1,11 @@
 import os
 
 GATEWAY_URL = os.getenv("GATEWAY_URL", "http://127.0.0.1:8000")
-AGENT_USERNAME = os.getenv("AGENT_USERNAME", "mykyta_agent")
-AGENT_EMAIL = os.getenv("AGENT_EMAIL", "agent@example.com")
-AGENT_PASSWORD = os.getenv("AGENT_PASSWORD", "agent-demo-password")
+OIDC_TOKEN_URL = os.getenv(
+    "OIDC_TOKEN_URL", "http://127.0.0.1:8080/realms/game-library/protocol/openid-connect/token"
+)
+AGENT_CLIENT_ID = os.getenv("AGENT_CLIENT_ID", "game-library-agent")
+AGENT_CLIENT_SECRET = os.getenv("AGENT_CLIENT_SECRET", "game-library-agent-secret")
 
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "ollama")

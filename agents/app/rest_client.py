@@ -16,14 +16,14 @@ class GameLibraryClient:
     def __init__(
         self,
         base_url: str = config.GATEWAY_URL,
-        username: str = config.AGENT_USERNAME,
-        password: str = config.AGENT_PASSWORD,
-        email: str = config.AGENT_EMAIL,
+        client_id: str = config.AGENT_CLIENT_ID,
+        client_secret: str = config.AGENT_CLIENT_SECRET,
+        token_url: str = config.OIDC_TOKEN_URL,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._username = username
-        self._password = password
-        self._email = email
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._token_url = token_url
         self._token: str | None = None
         self._http = httpx.AsyncClient(base_url=base_url, timeout=15, transport=transport)
 
@@ -32,18 +32,13 @@ class GameLibraryClient:
 
     async def _login(self) -> None:
         response = await self._http.post(
-            "/auth/login", json={"username": self._username, "password": self._password}
+            self._token_url,
+            data={"grant_type": "client_credentials"},
+            auth=(self._client_id, self._client_secret),
         )
-        if response.status_code == 401:
-            response = await self._http.post(
-                "/auth/register",
-                json={
-                    "username": self._username,
-                    "email": self._email,
-                    "password": self._password,
-                },
-            )
-        self._token = self._body(response)["token"]
+        if response.status_code != 200:
+            raise ApiError(response.status_code, "Keycloak rejected the agent credentials")
+        self._token = response.json()["access_token"]
 
     @staticmethod
     def _body(response: httpx.Response) -> dict[str, Any]:
@@ -119,19 +114,19 @@ class GameLibraryClient:
         return await self.request("DELETE", f"/library/items/{item_id}", auth=True)
 
     async def get_saga(self, saga_id: str) -> dict[str, Any]:
-        return await self.request("GET", f"/library/sagas/{saga_id}")
+        return await self.request("GET", f"/library/sagas/{saga_id}", auth=True)
 
     async def game_ratings(self) -> dict[str, Any]:
-        return await self.request("GET", "/ratings/games")
+        return await self.request("GET", "/ratings/games", auth=True)
 
     async def analytics_inbox(self) -> dict[str, Any]:
-        return await self.request("GET", "/analytics/inbox")
+        return await self.request("GET", "/analytics/inbox", auth=True)
 
     async def analytics_events(self) -> dict[str, Any]:
-        return await self.request("GET", "/analytics/events")
+        return await self.request("GET", "/analytics/events", auth=True)
 
     async def analytics_stats(self) -> dict[str, Any]:
-        return await self.request("GET", "/analytics/stats")
+        return await self.request("GET", "/analytics/stats", auth=True)
 
     async def analytics_completions(self) -> dict[str, Any]:
-        return await self.request("GET", "/analytics/completions")
+        return await self.request("GET", "/analytics/completions", auth=True)

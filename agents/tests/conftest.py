@@ -26,9 +26,9 @@ class FakeGateway:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path, method = request.url.path, request.method
         self.log.append(f"{method} {path}")
+        if path.endswith("/protocol/openid-connect/token"):
+            return httpx.Response(200, json={"access_token": "secret-token", "expires_in": 900})
         body = json.loads(request.content or b"{}")
-        if path == "/auth/login":
-            return httpx.Response(200, json={"token": "secret-token", "user_id": 1})
         if path == "/games":
             return httpx.Response(200, json={"items": [self.game()]})
         if path == "/library/me":
