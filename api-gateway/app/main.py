@@ -3,33 +3,44 @@ import socket
 from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import JSONResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 
 from app.discovery import next_url
+from common.security import bearer, verify_token
 
 SERVICE = os.getenv("SERVICE_NAME", "api-gateway")
 INSTANCE = socket.gethostname()
 CONSUL_HOST = os.getenv("CONSUL_HOST", "consul")
 CONSUL_PORT = int(os.getenv("CONSUL_PORT", "8500"))
 
+CORS_ALLOW_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ALLOW_ORIGINS", "https://cad.kpi.ua,http://cad.kpi.ua").split(",")
+    if origin.strip()
+]
+
 app = FastAPI(
     title="Game Library Tracker API Gateway",
-    version="1.0.0",
+    version="2.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ALLOW_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["X-Routed-To"],
+    max_age=600,
 )
 
 
-class RegisterIn(BaseModel):
-    username: str = Field(min_length=3, max_length=32)
-    email: str = Field(min_length=3, max_length=120)
-    password: str = Field(min_length=4, max_length=64)
-
-
-class LoginIn(BaseModel):
-    username: str
-    password: str
+class RefreshIn(BaseModel):
+    refresh_token: str
 
 
 class AddIn(BaseModel):
@@ -59,10 +70,13 @@ PIPELINE = (
 )
 
 
-bearer = HTTPBearer()
-
-
-def _auth_header(credentials: HTTPAuthorizationCredentials) -> dict[str, str]:
+def auth_header(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+) -> dict[str, str]:
+    if credentials is None:
+        raise HTTPException(status_code=401, detail="Missing bearer token",
+                            headers={"WWW-Authenticate": "Bearer"})
+    verify_token(credentials.credentials)
     return {"authorization": f"Bearer {credentials.credentials}"}
 
 
@@ -113,10 +127,11 @@ def forward(
     headers: dict | None = None,
 ):
     async def _respond():
-        status, payload, _instance = await call_service(
+        status, payload, instance = await call_service(
             service_name, method, path, json_body, params, headers
         )
-        return JSONResponse(status_code=status, content=payload)
+        extra = {"X-Routed-To": instance} if instance else {}
+        return JSONResponse(status_code=status, content=payload, headers=extra)
 
     return _respond()
 
@@ -203,19 +218,41 @@ async def balance(service_name: str, n: int = 6):
     return {"service": service_name, "hits": hits}
 
 
-@app.post("/auth/register", status_code=201)
-async def register(body: RegisterIn):
-    return await forward("auth-service", "POST", "/auth/register", body.model_dump())
+async def proxy_redirect(path: str, request: Request) -> Response:
+    try:
+        base = next_url("auth-service")
+    except LookupError:
+        raise HTTPException(status_code=503, detail="auth-service is not registered in Consul")
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
+        upstream = await client.get(f"{base}{path}", params=request.query_params)
+    keep = ("location", "content-type", "cache-control")
+    headers = {k: v for k, v in upstream.headers.items() if k.lower() in keep}
+    return Response(content=upstream.content, status_code=upstream.status_code, headers=headers)
 
 
-@app.post("/auth/login")
-async def login(body: LoginIn):
-    return await forward("auth-service", "POST", "/auth/login", body.model_dump())
+@app.get("/auth/login")
+async def login(request: Request):
+    return await proxy_redirect("/auth/login", request)
+
+
+@app.get("/auth/callback")
+async def callback(request: Request):
+    return await proxy_redirect("/auth/callback", request)
+
+
+@app.get("/auth/logout")
+async def logout(request: Request):
+    return await proxy_redirect("/auth/logout", request)
+
+
+@app.post("/auth/refresh")
+async def refresh(body: RefreshIn):
+    return await forward("auth-service", "POST", "/auth/refresh", body.model_dump())
 
 
 @app.get("/auth/me")
-async def me(credentials: HTTPAuthorizationCredentials = Depends(bearer)):
-    return await forward("auth-service", "GET", "/auth/me", headers=_auth_header(credentials))
+async def me(headers: dict = Depends(auth_header)):
+    return await forward("auth-service", "GET", "/auth/me", headers=headers)
 
 
 @app.get("/games")
@@ -229,23 +266,23 @@ async def game(game_id: int):
 
 
 @app.post("/library/items", status_code=201)
-async def add_item(body: AddIn, credentials: HTTPAuthorizationCredentials = Depends(bearer)):
+async def add_item(body: AddIn, headers: dict = Depends(auth_header)):
     return await forward(
         "library-service",
         "POST",
         "/library/items",
         body.model_dump(),
-        headers=_auth_header(credentials),
+        headers=headers,
     )
 
 
 @app.get("/library/me")
-async def my_library(credentials: HTTPAuthorizationCredentials = Depends(bearer)):
+async def my_library(headers: dict = Depends(auth_header)):
     return await forward(
         "library-service",
         "GET",
         "/library/me",
-        headers=_auth_header(credentials),
+        headers=headers,
     )
 
 
@@ -253,14 +290,14 @@ async def my_library(credentials: HTTPAuthorizationCredentials = Depends(bearer)
 async def update_progress(
     item_id: int,
     body: ProgressIn,
-    credentials: HTTPAuthorizationCredentials = Depends(bearer),
+    headers: dict = Depends(auth_header),
 ):
     return await forward(
         "library-service",
         "PATCH",
         f"/library/items/{item_id}",
         body.model_dump(exclude_none=True),
-        headers=_auth_header(credentials),
+        headers=headers,
     )
 
 
@@ -268,50 +305,50 @@ async def update_progress(
 async def complete_item(
     item_id: int,
     body: CompleteIn,
-    credentials: HTTPAuthorizationCredentials = Depends(bearer),
+    headers: dict = Depends(auth_header),
 ):
     return await forward(
         "library-service",
         "POST",
         f"/library/items/{item_id}/complete",
         body.model_dump(exclude_none=True),
-        headers=_auth_header(credentials),
+        headers=headers,
     )
 
 
 @app.delete("/library/items/{item_id}")
-async def remove_item(item_id: int, credentials: HTTPAuthorizationCredentials = Depends(bearer)):
+async def remove_item(item_id: int, headers: dict = Depends(auth_header)):
     return await forward(
         "library-service",
         "DELETE",
         f"/library/items/{item_id}",
-        headers=_auth_header(credentials),
+        headers=headers,
     )
 
 
 @app.get("/ratings/games")
-async def rating_games():
-    return await forward("rating-service", "GET", "/ratings/games")
+async def rating_games(headers: dict = Depends(auth_header)):
+    return await forward("rating-service", "GET", "/ratings/games", headers=headers)
 
 
 @app.get("/ratings/genres")
-async def rating_genres():
-    return await forward("rating-service", "GET", "/ratings/genres")
+async def rating_genres(headers: dict = Depends(auth_header)):
+    return await forward("rating-service", "GET", "/ratings/genres", headers=headers)
 
 
 @app.get("/ratings/developers")
-async def rating_developers():
-    return await forward("rating-service", "GET", "/ratings/developers")
+async def rating_developers(headers: dict = Depends(auth_header)):
+    return await forward("rating-service", "GET", "/ratings/developers", headers=headers)
 
 
 @app.get("/analytics/events")
-async def analytics_events():
-    return await forward("analytics-service", "GET", "/analytics/events")
+async def analytics_events(headers: dict = Depends(auth_header)):
+    return await forward("analytics-service", "GET", "/analytics/events", headers=headers)
 
 
 @app.get("/analytics/stats")
-async def analytics_stats():
-    return await forward("analytics-service", "GET", "/analytics/stats")
+async def analytics_stats(headers: dict = Depends(auth_header)):
+    return await forward("analytics-service", "GET", "/analytics/stats", headers=headers)
 
 
 class LibraryFaultsIn(BaseModel):
@@ -323,50 +360,50 @@ class AnalyticsFaultIn(BaseModel):
 
 
 @app.get("/library/sagas")
-async def library_sagas():
-    return await forward("library-service", "GET", "/library/sagas")
+async def library_sagas(headers: dict = Depends(auth_header)):
+    return await forward("library-service", "GET", "/library/sagas", headers=headers)
 
 
 @app.get("/library/sagas/{saga_id}")
-async def library_saga(saga_id: str):
-    return await forward("library-service", "GET", f"/library/sagas/{saga_id}")
+async def library_saga(saga_id: str, headers: dict = Depends(auth_header)):
+    return await forward("library-service", "GET", f"/library/sagas/{saga_id}", headers=headers)
 
 
 @app.get("/library/outbox")
-async def library_outbox():
-    return await forward("library-service", "GET", "/library/outbox")
+async def library_outbox(headers: dict = Depends(auth_header)):
+    return await forward("library-service", "GET", "/library/outbox", headers=headers)
 
 
 @app.get("/library/dead-letters")
-async def library_dead_letters():
-    return await forward("library-service", "GET", "/library/dead-letters")
+async def library_dead_letters(headers: dict = Depends(auth_header)):
+    return await forward("library-service", "GET", "/library/dead-letters", headers=headers)
 
 
 @app.post("/library/faults")
-async def library_faults(body: LibraryFaultsIn):
-    return await forward("library-service", "POST", "/library/faults", body.model_dump())
+async def library_faults(body: LibraryFaultsIn, headers: dict = Depends(auth_header)):
+    return await forward("library-service", "POST", "/library/faults", body.model_dump(), headers=headers)
 
 
 @app.get("/ratings/entries")
-async def rating_entries():
-    return await forward("rating-service", "GET", "/ratings/entries")
+async def rating_entries(headers: dict = Depends(auth_header)):
+    return await forward("rating-service", "GET", "/ratings/entries", headers=headers)
 
 
 @app.get("/analytics/inbox")
-async def analytics_inbox():
-    return await forward("analytics-service", "GET", "/analytics/inbox")
+async def analytics_inbox(headers: dict = Depends(auth_header)):
+    return await forward("analytics-service", "GET", "/analytics/inbox", headers=headers)
 
 
 @app.get("/analytics/completions")
-async def analytics_completions():
-    return await forward("analytics-service", "GET", "/analytics/completions")
+async def analytics_completions(headers: dict = Depends(auth_header)):
+    return await forward("analytics-service", "GET", "/analytics/completions", headers=headers)
 
 
 @app.get("/analytics/faults")
-async def analytics_fault():
-    return await forward("analytics-service", "GET", "/analytics/faults")
+async def analytics_fault(headers: dict = Depends(auth_header)):
+    return await forward("analytics-service", "GET", "/analytics/faults", headers=headers)
 
 
 @app.post("/analytics/faults")
-async def analytics_set_fault(body: AnalyticsFaultIn):
-    return await forward("analytics-service", "POST", "/analytics/faults", body.model_dump())
+async def analytics_set_fault(body: AnalyticsFaultIn, headers: dict = Depends(auth_header)):
+    return await forward("analytics-service", "POST", "/analytics/faults", body.model_dump(), headers=headers)
