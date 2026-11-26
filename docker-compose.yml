@@ -51,12 +51,40 @@ services:
     networks:
       - appnet
 
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    container_name: keycloak
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: http://localhost:8080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+      start_period: 20s
+    networks:
+      - appnet
+
   auth-service:
-    build: ./auth-service
+    build:
+      context: .
+      dockerfile: auth-service/Dockerfile
     environment:
       CONSUL_HOST: consul
       SERVICE_NAME: auth-service
       SERVICE_PORT: "8001"
+      OIDC_CLIENT_ID: game-library-web
+      OIDC_CLIENT_SECRET: game-library-web-secret
+      OIDC_REDIRECT_URI: http://localhost:8000/auth/callback
     depends_on:
       consul:
         condition: service_healthy
@@ -89,6 +117,8 @@ services:
       SAGA_MESSAGE_TTL_MS: "20000"
       SERVICE_NAME: library-service
       SERVICE_PORT: "8003"
+      OIDC_CLIENT_ID: library-service
+      OIDC_CLIENT_SECRET: library-service-secret
     depends_on:
       consul:
         condition: service_healthy
@@ -100,7 +130,9 @@ services:
       - appnet
 
   rating-service:
-    build: ./rating-service
+    build:
+      context: .
+      dockerfile: rating-service/Dockerfile
     environment:
       CONSUL_HOST: consul
       SERVICE_NAME: rating-service
@@ -135,13 +167,16 @@ services:
       - appnet
 
   api-gateway:
-    build: ./api-gateway
+    build:
+      context: .
+      dockerfile: api-gateway/Dockerfile
     ports:
       - "8000:8000"
     environment:
       CONSUL_HOST: consul
       SERVICE_NAME: api-gateway
       SERVICE_PORT: "8000"
+      CORS_ALLOW_ORIGINS: https://cad.kpi.ua,http://cad.kpi.ua
     depends_on:
       consul:
         condition: service_healthy
@@ -155,6 +190,7 @@ services:
       AGENT_ROLE: mcp
       CONSUL_HOST: consul
       GATEWAY_URL: http://api-gateway:8000
+      OIDC_TOKEN_URL: http://keycloak:8080/realms/game-library/protocol/openid-connect/token
       SERVICE_NAME: mcp-server
       SERVICE_PORT: "9003"
     ports:
@@ -176,6 +212,7 @@ services:
       AGENT_ROLE: producer
       CONSUL_HOST: consul
       GATEWAY_URL: http://api-gateway:8000
+      OIDC_TOKEN_URL: http://keycloak:8080/realms/game-library/protocol/openid-connect/token
       LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
       LLM_API_KEY: ${LLM_API_KEY:-ollama}
       LLM_MODEL: ${LLM_MODEL:-qwen3.5:4b}
@@ -202,6 +239,7 @@ services:
       PUBLIC_URL: http://consumer-agent:9002/
       CONSUL_HOST: consul
       GATEWAY_URL: http://api-gateway:8000
+      OIDC_TOKEN_URL: http://keycloak:8080/realms/game-library/protocol/openid-connect/token
       LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
       LLM_API_KEY: ${LLM_API_KEY:-ollama}
       LLM_MODEL: ${LLM_MODEL:-qwen3.5:4b}

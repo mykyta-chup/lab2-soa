@@ -1,0 +1,381 @@
+{
+  "realm": "game-library",
+  "enabled": true,
+  "displayName": "Game Library Tracker",
+  "sslRequired": "external",
+  "registrationAllowed": true,
+  "loginWithEmailAllowed": true,
+  "accessTokenLifespan": 900,
+  "ssoSessionIdleTimeout": 1800,
+  "bruteForceProtected": true,
+  "failureFactor": 5,
+  "roles": {
+    "realm": [
+      {
+        "name": "player",
+        "description": "Regular player: own library, ratings and analytics"
+      },
+      {
+        "name": "viewer",
+        "description": "Read-only access"
+      },
+      {
+        "name": "ops-admin",
+        "description": "Operational endpoints (fault injection)"
+      },
+      {
+        "name": "rating-writer",
+        "description": "Service role allowed to write ratings"
+      }
+    ]
+  },
+  "defaultRole": {
+    "name": "default-roles-game-library",
+    "composite": true,
+    "composites": {
+      "realm": [
+        "viewer"
+      ]
+    }
+  },
+  "clientScopes": [
+    {
+      "name": "library:read",
+      "description": "Read the user's game library",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Read the user's game library"
+      }
+    },
+    {
+      "name": "library:write",
+      "description": "Add, update, complete and remove library items",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Add, update, complete and remove library items"
+      }
+    },
+    {
+      "name": "ratings:read",
+      "description": "Read aggregated game ratings",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Read aggregated game ratings"
+      }
+    },
+    {
+      "name": "ratings:write",
+      "description": "Reserve, confirm and cancel ratings (service-to-service)",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Reserve, confirm and cancel ratings (service-to-service)"
+      }
+    },
+    {
+      "name": "analytics:read",
+      "description": "Read analytics events and statistics",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Read analytics events and statistics"
+      }
+    },
+    {
+      "name": "ops:admin",
+      "description": "Fault injection and other operational endpoints",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "true",
+        "consent.screen.text": "Fault injection and other operational endpoints"
+      }
+    },
+    {
+      "name": "game-library-api",
+      "description": "Audience and identity claims for Game Library Tracker services",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "false",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "game-library-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "sub",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-sub-mapper",
+          "consentRequired": false,
+          "config": {
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "username",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "username",
+            "claim.name": "preferred_username",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "email",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "email",
+            "claim.name": "email",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        },
+        {
+          "name": "realm roles",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "consentRequired": false,
+          "config": {
+            "claim.name": "roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "scopeMappings": [
+    {
+      "clientScope": "library:read",
+      "roles": [
+        "player",
+        "viewer"
+      ]
+    },
+    {
+      "clientScope": "library:write",
+      "roles": [
+        "player"
+      ]
+    },
+    {
+      "clientScope": "ratings:read",
+      "roles": [
+        "player",
+        "viewer"
+      ]
+    },
+    {
+      "clientScope": "ratings:write",
+      "roles": [
+        "rating-writer"
+      ]
+    },
+    {
+      "clientScope": "analytics:read",
+      "roles": [
+        "player",
+        "viewer"
+      ]
+    },
+    {
+      "clientScope": "ops:admin",
+      "roles": [
+        "ops-admin"
+      ]
+    }
+  ],
+  "defaultDefaultClientScopes": [
+    "game-library-api"
+  ],
+  "defaultOptionalClientScopes": [],
+  "clients": [
+    {
+      "clientId": "game-library-web",
+      "name": "Game Library Tracker (web login)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "game-library-web-secret",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [
+        "http://localhost:8000/auth/callback"
+      ],
+      "webOrigins": [
+        "https://cad.kpi.ua"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:8000/"
+      },
+      "defaultClientScopes": [
+        "game-library-api"
+      ],
+      "optionalClientScopes": [
+        "library:read",
+        "library:write",
+        "ratings:read",
+        "analytics:read",
+        "ops:admin"
+      ]
+    },
+    {
+      "clientId": "game-library-agent",
+      "name": "AI agents from lab 4 (client credentials)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "game-library-agent-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": [
+        "game-library-api",
+        "library:read",
+        "library:write",
+        "ratings:read",
+        "analytics:read"
+      ],
+      "optionalClientScopes": []
+    },
+    {
+      "clientId": "library-service",
+      "name": "library-service (service-to-service)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "library-service-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "fullScopeAllowed": false,
+      "defaultClientScopes": [
+        "game-library-api",
+        "ratings:write"
+      ],
+      "optionalClientScopes": []
+    }
+  ],
+  "users": [
+    {
+      "id": "a1f0c3e2-0001-4c1e-9a10-000000000001",
+      "username": "player",
+      "enabled": true,
+      "email": "player@game-library.local",
+      "emailVerified": true,
+      "firstName": "Demo",
+      "lastName": "Player",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "player-pass",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "default-roles-game-library",
+        "player"
+      ]
+    },
+    {
+      "id": "a1f0c3e2-0002-4c1e-9a10-000000000002",
+      "username": "viewer",
+      "enabled": true,
+      "email": "viewer@game-library.local",
+      "emailVerified": true,
+      "firstName": "Demo",
+      "lastName": "Viewer",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "viewer-pass",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "default-roles-game-library",
+        "viewer"
+      ]
+    },
+    {
+      "id": "a1f0c3e2-0003-4c1e-9a10-000000000003",
+      "username": "admin",
+      "enabled": true,
+      "email": "admin@game-library.local",
+      "emailVerified": true,
+      "firstName": "Demo",
+      "lastName": "Admin",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "admin-pass",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "default-roles-game-library",
+        "player",
+        "ops-admin"
+      ]
+    },
+    {
+      "id": "a1f0c3e2-0004-4c1e-9a10-000000000004",
+      "username": "service-account-game-library-agent",
+      "enabled": true,
+      "serviceAccountClientId": "game-library-agent",
+      "realmRoles": [
+        "default-roles-game-library",
+        "player"
+      ]
+    },
+    {
+      "id": "a1f0c3e2-0005-4c1e-9a10-000000000005",
+      "username": "service-account-library-service",
+      "enabled": true,
+      "serviceAccountClientId": "library-service",
+      "realmRoles": [
+        "default-roles-game-library",
+        "rating-writer"
+      ]
+    }
+  ]
+}
