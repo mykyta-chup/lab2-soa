@@ -3,3 +3,8 @@ uvicorn
 httpx
 requests
 pika
+prometheus-client>=0.21
+opentelemetry-sdk>=1.30
+opentelemetry-exporter-otlp-proto-http>=1.30
+opentelemetry-instrumentation-fastapi>=0.51b0
+opentelemetry-instrumentation-httpx>=0.51b0

@@ -9,7 +9,20 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from opentelemetry.trace import SpanKind
+from prometheus_client import Counter
+from prometheus_client.core import GaugeMetricFamily
+from prometheus_client.registry import REGISTRY
+
 from common.messaging import connection_parameters, declare_topology
+from common.observability import count_business_event, get_logger, inject_context, span
+
+logger = get_logger("outbox")
+
+PUBLISHED = Counter("outbox_published_total", "Outbox messages published to RabbitMQ",
+                    ["service", "event"])
+PUBLISH_FAILURES = Counter("outbox_publish_failures_total", "Failed outbox publish attempts",
+                           ["service", "event"])
 
 OUTBOX_DDL = """
 CREATE TABLE IF NOT EXISTS outbox (
@@ -49,7 +62,14 @@ def enqueue(
     ttl_ms: int | None = None,
 ) -> str:
     message_id = str(uuid.uuid4())
-    body = {"message_id": message_id, "event": event_type, "saga_id": saga_id, **payload}
+    body = {
+        "message_id": message_id,
+        "event": event_type,
+        "saga_id": saga_id,
+        "occurred_at": time.time(),
+        "trace": inject_context(),
+        **payload,
+    }
     cur.execute(
         """
         INSERT INTO outbox (id, aggregate_id, event_type, exchange, routing_key,
@@ -68,7 +88,36 @@ def enqueue(
         ),
     )
     cur.execute(f"NOTIFY {CHANNEL}")
+    count_business_event(event_type)
     return message_id
+
+
+class OutboxLagCollector:
+    def __init__(self, dsn: str, service: str) -> None:
+        self.dsn = dsn
+        self.service = service
+
+    def collect(self):
+        pending = GaugeMetricFamily("outbox_pending_messages", "PENDING rows in the outbox",
+                                    labels=["service"])
+        oldest = GaugeMetricFamily("outbox_oldest_pending_age_seconds",
+                                   "Age of the oldest unpublished outbox row", labels=["service"])
+        try:
+            with psycopg.connect(self.dsn, connect_timeout=2) as conn:
+                count, age = conn.execute(
+                    "SELECT count(*), COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0) "
+                    "FROM outbox WHERE status = 'PENDING'"
+                ).fetchone()
+        except Exception:
+            return
+        pending.add_metric([self.service], count)
+        oldest.add_metric([self.service], float(age))
+        yield pending
+        yield oldest
+
+
+def register_outbox_metrics(dsn: str, service: str) -> None:
+    REGISTRY.register(OutboxLagCollector(dsn, service))
 
 
 class OutboxDispatcher(threading.Thread):
@@ -89,8 +138,8 @@ class OutboxDispatcher(threading.Thread):
         self._rabbit: pika.BlockingConnection | None = None
         self._channel = None
 
-    def log(self, message: str) -> None:
-        print(f"[outbox] {message}", flush=True)
+    def log(self, message: str, level: str = "info", **fields: Any) -> None:
+        getattr(logger, level)(message, extra={"component": "outbox", **fields})
 
     def run(self) -> None:
         while True:
@@ -103,7 +152,7 @@ class OutboxDispatcher(threading.Thread):
                         for _ in listen_conn.notifies(timeout=self.poll_seconds, stop_after=1):
                             pass
             except Exception as exc:
-                self.log(f"dispatcher loop error: {exc!r}; restarting in 2s")
+                self.log(f"dispatcher loop error: {exc!r}; restarting in 2s", "error")
                 time.sleep(2)
 
     def _channel_or_connect(self):
@@ -128,13 +177,15 @@ class OutboxDispatcher(threading.Thread):
 
     def _publish(self, row: dict[str, Any]) -> None:
         channel = self._channel_or_connect()
+        headers: dict[str, Any] = {"saga_id": str(row["saga_id"])} if row["saga_id"] else {}
+        headers.update(inject_context())
         properties = pika.BasicProperties(
             message_id=str(row["id"]),
             type=row["event_type"],
             content_type="application/json",
             delivery_mode=2,
             expiration=str(row["ttl_ms"]) if row["ttl_ms"] else None,
-            headers={"saga_id": str(row["saga_id"])} if row["saga_id"] else None,
+            headers=headers or None,
         )
         channel.basic_publish(
             exchange=row["exchange"],
@@ -161,8 +212,16 @@ class OutboxDispatcher(threading.Thread):
                     ).fetchall()
                     for row in rows:
                         try:
-                            self._publish(row)
+                            with span(f"publish {row['event_type']}", row["payload"].get("trace"),
+                                      SpanKind.PRODUCER, **{
+                                          "messaging.system": "rabbitmq",
+                                          "messaging.destination.name": row["exchange"],
+                                          "messaging.message.id": str(row["id"]),
+                                          "saga.id": row["saga_id"],
+                                      }):
+                                self._publish(row)
                         except Exception as exc:
+                            PUBLISH_FAILURES.labels(self.label, row["event_type"]).inc()
                             self._close_rabbit()
                             attempts = row["attempts"] + 1
                             delay = min(MAX_BACKOFF_SECONDS, 2 ** min(attempts, 5))
@@ -178,7 +237,8 @@ class OutboxDispatcher(threading.Thread):
                             failures.append((row["event_type"], attempts, str(row["id"])))
                             self.log(
                                 f"{row['event_type']} {row['id']} attempt {attempts} failed: "
-                                f"{exc!r}; retry in {delay}s"
+                                f"{exc!r}; retry in {delay}s", "warning",
+                                event_type=row["event_type"], message_id=str(row["id"]),
                             )
                             continue
                         if self.crash_hook():
@@ -192,11 +252,13 @@ class OutboxDispatcher(threading.Thread):
                             """,
                             (row["id"],),
                         )
-                        self.log(f"{row['event_type']} {row['id']} -> PUBLISHED")
+                        PUBLISHED.labels(self.label, row["event_type"]).inc()
+                        self.log(f"{row['event_type']} {row['id']} -> PUBLISHED",
+                                 event_type=row["event_type"], message_id=str(row["id"]))
         except SimulatedCrash as crash:
             self.log(
                 f"SIMULATED CRASH after publishing {crash.row['event_type']} {crash.row['id']} "
-                "but before COMMIT: the row stays PENDING and will be sent again"
+                "but before COMMIT: the row stays PENDING and will be sent again", "error"
             )
 
 
