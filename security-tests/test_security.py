@@ -62,7 +62,7 @@ def test_cors_headers_survive_proxying(tokens):
     assert ok.status_code == 200 and denied.status_code == 401
     for r in (ok, denied):
         assert r.headers["access-control-allow-origin"] == CAD
-    assert ok.headers["access-control-expose-headers"] == "X-Routed-To"
+    assert ok.headers["access-control-expose-headers"] == "X-Routed-To, X-Trace-Id"
 
 
 def test_no_token_is_401():
