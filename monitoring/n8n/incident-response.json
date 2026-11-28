@@ -1,0 +1,265 @@
+[
+  {
+    "id": "IncidentResponse01",
+    "name": "Incident response (Alertmanager -> tickets)",
+    "active": true,
+    "nodes": [
+      {
+        "id": "alertmanager-webhook",
+        "name": "Alertmanager webhook",
+        "type": "n8n-nodes-base.webhook",
+        "typeVersion": 2,
+        "position": [
+          0,
+          300
+        ],
+        "parameters": {
+          "httpMethod": "POST",
+          "path": "alertmanager",
+          "responseMode": "onReceived",
+          "options": {}
+        },
+        "webhookId": "2d3c2a3e-5f0e-4f55-9a52-alertmanager"
+      },
+      {
+        "id": "build-tickets",
+        "name": "Build tickets",
+        "type": "n8n-nodes-base.code",
+        "typeVersion": 2,
+        "position": [
+          240,
+          300
+        ],
+        "parameters": {
+          "jsCode": "const body = $json.body ?? $json;\nconst grafana = $env.GRAFANA_URL || 'http://localhost:3000';\nconst jaeger = $env.JAEGER_URL || 'http://localhost:16686';\n\nconst RUNBOOKS = {\n  InstanceDown: 'Check `docker compose ps`, container logs in Grafana/Loki; restart the replica (`docker compose up -d --scale <service>=N`). Consul already removed it from routing.',\n  ConsulHealthCheckCritical: 'The instance fails /health. Inspect its logs by trace_id; restart or scale out.',\n  HighLatencyP99: 'Open the slowest traces in Jaeger for the service; if the spike follows a deploy or fault injection, roll it back (POST /library/faults {\"latency_ms\":0}).',\n  LatencyAnomaly: 'Latency deviates from its baseline: compare with the last deploy and roll back if the degradation started after it.',\n  HighErrorRate: 'Filter Loki by level=ERROR for the service; check upstream errors on the gateway panel.',\n  ReplicationLagHigh: 'Analytics consumer or outbox is stuck: check consumer logs, RabbitMQ queue depth and /analytics/faults; sagas will time out and compensate.',\n  DeadLetterQueueNotEmpty: 'Inspect /library/dead-letters, fix the consumer and replay the events.',\n};\n\nconst items = [];\nfor (const alert of body.alerts ?? []) {\n  const l = alert.labels ?? {};\n  const a = alert.annotations ?? {};\n  const severity = l.severity ?? 'warning';\n  const priority = severity === 'critical'\n    ? (['availability', 'replication'].includes(l.category) ? 'P1' : 'P2')\n    : 'P3';\n  const started = new Date(alert.startsAt);\n  const stamp = started.toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-');\n  const service = l.service_name ?? l.job ?? 'system';\n  const query = encodeURIComponent(`{service=\"${service}\"} | json | level=~\"WARNING|ERROR\"`);\n  items.push({ json: {\n    ticket: `INC-${stamp}-${alert.fingerprint.slice(0, 4).toUpperCase()}`,\n    fingerprint: alert.fingerprint,\n    status: alert.status,\n    alertname: l.alertname,\n    severity,\n    priority,\n    category: l.category ?? null,\n    service,\n    instance: l.instance ?? l.service_id ?? null,\n    summary: a.summary ?? l.alertname,\n    description: a.description ?? '',\n    runbook: RUNBOOKS[l.alertname] ?? 'Investigate with the Game Library dashboard.',\n    started_at: alert.startsAt,\n    ended_at: alert.status === 'resolved' ? alert.endsAt : null,\n    labels: l,\n    links: {\n      dashboard: `${grafana}/d/game-library-observability`,\n      logs: `${grafana}/explore?left=${encodeURIComponent(JSON.stringify({datasource: 'loki', queries: [{refId: 'A', expr: `{service=\"${service}\"}`}]}))}`,\n      traces: `${jaeger}/search?service=${service}&lookback=1h&minDuration=300ms`,\n      alert: alert.generatorURL,\n    },\n  }});\n}\nreturn items;"
+        }
+      },
+      {
+        "id": "firing",
+        "name": "Firing?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          480,
+          300
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "typeValidation": "loose",
+              "version": 2
+            },
+            "conditions": [
+              {
+                "id": "={{ $jso",
+                "leftValue": "={{ $json.status }}",
+                "operator": {
+                  "type": "string",
+                  "operation": "equals"
+                },
+                "rightValue": "firing"
+              }
+            ],
+            "combinator": "and"
+          },
+          "options": {}
+        }
+      },
+      {
+        "id": "open-or-update-ticket",
+        "name": "Open or update ticket",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.6,
+        "position": [
+          740,
+          200
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "=INSERT INTO incidents (ticket, fingerprint, alertname, severity, priority, category,\n  service, instance, summary, description, runbook, links, labels, started_at)\nSELECT j->>'ticket', j->>'fingerprint', j->>'alertname', j->>'severity', j->>'priority',\n  j->>'category', j->>'service', j->>'instance', j->>'summary', j->>'description',\n  j->>'runbook', j->'links', j->'labels', (j->>'started_at')::timestamptz\nFROM (SELECT $inc${{ JSON.stringify($json) }}$inc$::jsonb AS j) AS alert\nON CONFLICT (fingerprint) WHERE status = 'OPEN'\nDO UPDATE SET occurrences = incidents.occurrences + 1, updated_at = now(),\n  summary = EXCLUDED.summary\nRETURNING ticket, status, priority, severity, alertname, service, summary, runbook,\n  occurrences, links",
+          "options": {}
+        },
+        "credentials": {
+          "postgres": {
+            "id": "incidents-db",
+            "name": "Incidents DB"
+          }
+        }
+      },
+      {
+        "id": "resolve-ticket",
+        "name": "Resolve ticket",
+        "type": "n8n-nodes-base.postgres",
+        "typeVersion": 2.6,
+        "position": [
+          740,
+          420
+        ],
+        "parameters": {
+          "operation": "executeQuery",
+          "query": "=UPDATE incidents\nSET status = 'RESOLVED',\n    resolved_at = COALESCE(NULLIF(NULLIF($inc${{ $json.ended_at }}$inc$, ''), 'null')::timestamptz, now()),\n    updated_at = now()\nWHERE fingerprint = $inc${{ $json.fingerprint }}$inc$ AND status = 'OPEN'\nRETURNING ticket, status, priority, severity, alertname, service, summary, runbook,\n  occurrences, links",
+          "options": {}
+        },
+        "credentials": {
+          "postgres": {
+            "id": "incidents-db",
+            "name": "Incidents DB"
+          }
+        }
+      },
+      {
+        "id": "slack-configured",
+        "name": "Slack configured?",
+        "type": "n8n-nodes-base.if",
+        "typeVersion": 2.2,
+        "position": [
+          1000,
+          300
+        ],
+        "parameters": {
+          "conditions": {
+            "options": {
+              "caseSensitive": true,
+              "typeValidation": "loose",
+              "version": 2
+            },
+            "conditions": [
+              {
+                "id": "={{ $env",
+                "leftValue": "={{ $env.SLACK_WEBHOOK_URL }}",
+                "operator": {
+                  "type": "string",
+                  "operation": "notEmpty",
+                  "singleValue": true
+                }
+              }
+            ],
+            "combinator": "and"
+          },
+          "options": {}
+        }
+      },
+      {
+        "id": "notify-slack",
+        "name": "Notify Slack",
+        "type": "n8n-nodes-base.httpRequest",
+        "typeVersion": 4.2,
+        "position": [
+          1260,
+          200
+        ],
+        "parameters": {
+          "method": "POST",
+          "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+          "sendBody": true,
+          "specifyBody": "json",
+          "jsonBody": "={{ JSON.stringify({\n  text: `${$json.status === 'OPEN' ? ':rotating_light:' : ':white_check_mark:'} *${$json.ticket}* [${$json.priority}] ${$json.status}: ${$json.summary}`,\n  blocks: [\n    { type: 'section', text: { type: 'mrkdwn', text: `*${$json.ticket}* — ${$json.alertname} on \\`${$json.service}\\`\\n${$json.summary}\\nStatus: *${$json.status}*, priority ${$json.priority}, occurrences ${$json.occurrences}` } },\n    { type: 'section', text: { type: 'mrkdwn', text: `*Runbook:* ${$json.runbook}\\n<${$json.links.dashboard}|Dashboard> · <${$json.links.traces}|Traces>` } }\n  ]\n}) }}",
+          "options": {}
+        }
+      },
+      {
+        "id": "ticket-stored",
+        "name": "Ticket stored",
+        "type": "n8n-nodes-base.noOp",
+        "typeVersion": 1,
+        "position": [
+          1260,
+          420
+        ],
+        "parameters": {}
+      }
+    ],
+    "connections": {
+      "Alertmanager webhook": {
+        "main": [
+          [
+            {
+              "node": "Build tickets",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Build tickets": {
+        "main": [
+          [
+            {
+              "node": "Firing?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Firing?": {
+        "main": [
+          [
+            {
+              "node": "Open or update ticket",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Resolve ticket",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Open or update ticket": {
+        "main": [
+          [
+            {
+              "node": "Slack configured?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Resolve ticket": {
+        "main": [
+          [
+            {
+              "node": "Slack configured?",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      },
+      "Slack configured?": {
+        "main": [
+          [
+            {
+              "node": "Notify Slack",
+              "type": "main",
+              "index": 0
+            }
+          ],
+          [
+            {
+              "node": "Ticket stored",
+              "type": "main",
+              "index": 0
+            }
+          ]
+        ]
+      }
+    },
+    "settings": {
+      "executionOrder": "v1",
+      "saveDataSuccessExecution": "all",
+      "saveManualExecutions": true,
+      "timezone": "Europe/Kyiv"
+    },
+    "pinData": {},
+    "versionId": "6f1b2c3d-0000-4000-8000-000000000006",
+    "tags": []
+  }
+]
