@@ -1,0 +1,8 @@
+apiVersion: 1
+providers:
+  - name: game-library
+    folder: Game Library Tracker
+    type: file
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards

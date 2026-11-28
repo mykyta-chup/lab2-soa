@@ -40,6 +40,7 @@ services:
       POSTGRES_PASSWORD: postgres
     volumes:
       - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./postgres/incidents.sql:/docker-entrypoint-initdb.d/zz-incidents.sql:ro
       - pgdata:/var/lib/postgresql/data
     ports:
       - "5432:5432"
@@ -92,7 +93,9 @@ services:
       - appnet
 
   metadata-service:
-    build: ./metadata-service
+    build:
+      context: .
+      dockerfile: metadata-service/Dockerfile
     environment:
       CONSUL_HOST: consul
       SERVICE_NAME: metadata-service
@@ -258,8 +261,124 @@ services:
     networks:
       - appnet
 
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=3d
+      - --web.enable-lifecycle
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+    ports:
+      - "9090:9090"
+    networks:
+      - appnet
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    container_name: alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+    volumes:
+      - ./monitoring/alertmanager:/etc/alertmanager:ro
+    ports:
+      - "9093:9093"
+    networks:
+      - appnet
+
+  consul-exporter:
+    image: prom/consul-exporter:v0.13.0
+    container_name: consul-exporter
+    command:
+      - --consul.server=consul:8500
+    depends_on:
+      consul:
+        condition: service_healthy
+    networks:
+      - appnet
+
+  loki:
+    image: grafana/loki:3.5.5
+    container_name: loki
+    command: -config.file=/etc/loki/local-config.yaml
+    ports:
+      - "3100:3100"
+    networks:
+      - appnet
+
+  promtail:
+    image: grafana/promtail:3.5.5
+    container_name: promtail
+    command: -config.file=/etc/promtail/promtail.yml
+    volumes:
+      - ./monitoring/promtail:/etc/promtail:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+    networks:
+      - appnet
+
+  jaeger:
+    image: jaegertracing/jaeger:2.10.0
+    container_name: jaeger
+    ports:
+      - "16686:16686"
+      - "4317:4317"
+      - "4318:4318"
+    networks:
+      - appnet
+
+  grafana:
+    image: grafana/grafana:12.2.0
+    container_name: grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/game-library.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - loki
+      - jaeger
+    networks:
+      - appnet
+
+  n8n:
+    image: n8nio/n8n:1.121.3
+    container_name: n8n
+    environment:
+      GENERIC_TIMEZONE: Europe/Kyiv
+      TZ: Europe/Kyiv
+      N8N_SECURE_COOKIE: "false"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      N8N_RUNNERS_ENABLED: "true"
+      WEBHOOK_URL: http://localhost:5678/
+      GRAFANA_URL: http://localhost:3000
+      JAEGER_URL: http://localhost:16686
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./monitoring/n8n:/workflows:ro
+    ports:
+      - "5678:5678"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - appnet
+
 volumes:
   pgdata:
+  n8n_data:
 
 networks:
   appnet:

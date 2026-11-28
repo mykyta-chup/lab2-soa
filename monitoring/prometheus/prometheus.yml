@@ -1,0 +1,49 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+  external_labels:
+    system: game-library-tracker
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: services
+    metrics_path: /metrics
+    consul_sd_configs:
+      - server: consul:8500
+        refresh_interval: 5s
+    relabel_configs:
+      - source_labels: [__meta_consul_service]
+        regex: (api-gateway|auth-service|metadata-service|library-service|rating-service|analytics-service)
+        action: keep
+      - source_labels: [__meta_consul_service]
+        target_label: job
+      - source_labels: [__meta_consul_service_id]
+        target_label: consul_id
+      - source_labels: [__meta_consul_service]
+        regex: api-gateway
+        replacement: coordinator
+        target_label: role
+      - source_labels: [__meta_consul_service]
+        regex: (auth|metadata|library|rating|analytics)-service
+        replacement: shard
+        target_label: role
+
+  - job_name: rabbitmq
+    metrics_path: /metrics/per-object
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  - job_name: consul
+    static_configs:
+      - targets: ["consul-exporter:9107"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

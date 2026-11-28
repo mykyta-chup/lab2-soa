@@ -1,0 +1,13 @@
+route:
+  receiver: n8n-incidents
+  group_by: [alertname, job]
+  group_wait: 5s
+  group_interval: 30s
+  repeat_interval: 30m
+
+receivers:
+  - name: n8n-incidents
+    webhook_configs:
+      - url: http://n8n:5678/webhook/alertmanager
+        send_resolved: true
+        max_alerts: 20

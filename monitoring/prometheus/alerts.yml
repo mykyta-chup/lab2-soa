@@ -1,0 +1,115 @@
+groups:
+  - name: game-library-recording
+    rules:
+      - record: service:http_requests:rate1m
+        expr: sum by (job) (rate(http_server_requests_total[1m]))
+      - record: service:http_errors:ratio1m
+        expr: |
+          sum by (job) (rate(http_server_requests_total{status=~"5.."}[1m]))
+            / clamp_min(sum by (job) (rate(http_server_requests_total[1m])), 1e-9)
+      - record: service:latency_p99:1m
+        expr: histogram_quantile(0.99, sum by (job, le) (rate(http_server_request_duration_seconds_bucket[1m]))) >= 0
+      - record: service:latency_p95:1m
+        expr: histogram_quantile(0.95, sum by (job, le) (rate(http_server_request_duration_seconds_bucket[1m]))) >= 0
+      - record: service:latency_p50:1m
+        expr: histogram_quantile(0.50, sum by (job, le) (rate(http_server_request_duration_seconds_bucket[1m]))) >= 0
+      - record: system:replication_lag_seconds
+        expr: |
+          max(
+            max(analytics_replication_lag_seconds)
+            or max(outbox_oldest_pending_age_seconds)
+          )
+
+  - name: game-library-critical
+    rules:
+      - alert: InstanceDown
+        expr: up{job=~".*-service|api-gateway"} == 0
+        for: 15s
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "{{ $labels.job }} instance {{ $labels.instance }} is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} ({{ $labels.job }}) for more than 15 seconds."
+
+      - alert: ReplicaCountDropped
+        expr: |
+          count by (job) (up{job=~".*-service|api-gateway"} == 1)
+            < max_over_time(count by (job) (up{job=~".*-service|api-gateway"} == 1)[10m:15s])
+        for: 30s
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "{{ $labels.job }} runs with fewer replicas than 10 minutes ago"
+          description: "A replica of {{ $labels.job }} disappeared; the remaining instances take all the load."
+
+      - alert: ConsulHealthCheckCritical
+        expr: consul_health_service_status{status="critical", service_name=~".*-service|api-gateway"} == 1
+        for: 15s
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "Consul marks {{ $labels.service_id }} as critical"
+          description: "Health check of {{ $labels.service_id }} fails, the gateway no longer routes traffic to it."
+
+      - alert: HighLatencyP99
+        expr: service:latency_p99:1m > 0.5 and service:http_requests:rate1m > 0.2
+        for: 30s
+        labels:
+          severity: warning
+          category: latency
+        annotations:
+          summary: "p99 latency of {{ $labels.job }} is {{ $value | humanizeDuration }}"
+          description: "99th percentile of request duration is above the 500 ms threshold for 30 seconds."
+
+      - alert: HighErrorRate
+        expr: service:http_errors:ratio1m > 0.05 and service:http_requests:rate1m > 0.2
+        for: 30s
+        labels:
+          severity: critical
+          category: errors
+        annotations:
+          summary: "{{ $labels.job }} returns {{ $value | humanizePercentage }} of 5xx"
+          description: "More than 5% of requests fail with a server error."
+
+      - alert: ReplicationLagHigh
+        expr: system:replication_lag_seconds > 10
+        for: 10s
+        labels:
+          severity: critical
+          category: replication
+        annotations:
+          summary: "Event replication lag is {{ $value | humanize }}s"
+          description: "Library events reach analytics-service with more than 10 seconds of delay (outbox or consumer is stuck)."
+
+      - alert: DeadLetterQueueNotEmpty
+        expr: rabbitmq_queue_messages{queue="library.events.dlq"} > 0
+        for: 30s
+        labels:
+          severity: warning
+          category: replication
+        annotations:
+          summary: "{{ $value }} message(s) wait in library.events.dlq"
+          description: "Events were dead-lettered and are not processed by the saga listener."
+
+  - name: game-library-aiops
+    rules:
+      - record: service:latency_p95:baseline_avg10m
+        expr: avg_over_time(service:latency_p95:1m[10m] offset 1m)
+      - record: service:latency_p95:baseline_stddev10m
+        expr: stddev_over_time(service:latency_p95:1m[10m] offset 1m)
+      - alert: LatencyAnomaly
+        expr: |
+          (service:latency_p95:1m - service:latency_p95:baseline_avg10m)
+            / clamp_min(service:latency_p95:baseline_stddev10m, 0.01) > 3
+          and service:latency_p95:1m > 0.05
+          and service:http_requests:rate1m > 0.2
+        for: 20s
+        labels:
+          severity: warning
+          category: anomaly
+        annotations:
+          summary: "Latency anomaly on {{ $labels.job }} (z-score {{ $value | humanize }})"
+          description: "p95 latency deviates from the 10-minute baseline by more than 3 standard deviations; possible degradation after a deploy, consider rollback."
