@@ -7,7 +7,10 @@ import threading
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from common.observability import count_business_event, get_logger, setup_observability
 from common.security import require_scope
+
+logger = get_logger("rating")
 
 SERVICE = os.getenv("SERVICE_NAME", "rating-service")
 READ = [Depends(require_scope("ratings:read"))]
@@ -15,6 +18,7 @@ WRITE = [Depends(require_scope("ratings:write"))]
 INSTANCE = socket.gethostname()
 
 app = FastAPI(title="Rating Service", version="1.0.0")
+setup_observability(app, SERVICE)
 
 entries: list[dict[str, Any]] = []
 lock = threading.Lock()
@@ -98,8 +102,10 @@ def add_rating(body: RatingIn):
             existing = _by_saga(body.saga_id)
             return instance_payload(**existing, stored=False)
         entries.append(record)
-    print(f"[rating] {record['state']} rating {record['rating']} for {record['title']}"
-          + (f" (saga {body.saga_id})" if body.saga_id else ""), flush=True)
+    count_business_event(f"rating.{record['state'].lower()}")
+    logger.info(f"{record['state']} rating {record['rating']} for {record['title']}"
+                + (f" (saga {body.saga_id})" if body.saga_id else ""),
+                extra={"saga_id": body.saga_id, "rating": record["rating"], "game_id": body.game_id})
     return instance_payload(**record, stored=True)
 
 
@@ -110,7 +116,9 @@ def confirm_rating(saga_id: str):
         if entry["state"] == "CANCELLED":
             raise HTTPException(status_code=409, detail="Rating was already cancelled")
         entry["state"] = "CONFIRMED"
-    print(f"[rating] CONFIRMED rating {entry['rating']} for {entry['title']} (saga {saga_id})", flush=True)
+    count_business_event("rating.confirmed")
+    logger.info(f"CONFIRMED rating {entry['rating']} for {entry['title']} (saga {saga_id})",
+                extra={"saga_id": saga_id})
     return instance_payload(**entry)
 
 
@@ -121,7 +129,9 @@ def cancel_rating(saga_id: str):
         if entry["state"] == "CONFIRMED":
             raise HTTPException(status_code=409, detail="Rating is already confirmed")
         entry["state"] = "CANCELLED"
-    print(f"[rating] CANCELLED rating {entry['rating']} for {entry['title']} (saga {saga_id})", flush=True)
+    count_business_event("rating.cancelled")
+    logger.info(f"CANCELLED rating {entry['rating']} for {entry['title']} (saga {saga_id})",
+                extra={"saga_id": saga_id})
     return instance_payload(**entry)
 
 

@@ -6,7 +6,10 @@ from typing import Iterator
 import psycopg
 from psycopg.rows import dict_row
 
+from common.observability import get_logger
 from common.outbox import OUTBOX_DDL
+
+logger = get_logger("library.db")
 
 DSN = os.getenv("DATABASE_URL", "postgresql://library:library@postgres:5432/library")
 
@@ -52,6 +55,7 @@ CREATE TABLE IF NOT EXISTS sagas (
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     deadline_at   TIMESTAMPTZ NOT NULL
 );
+ALTER TABLE sagas ADD COLUMN IF NOT EXISTS trace JSONB;
 CREATE INDEX IF NOT EXISTS sagas_open_idx ON sagas (state, deadline_at)
     WHERE state NOT IN ('COMPLETED', 'COMPENSATED');
 
@@ -101,9 +105,9 @@ def init_db() -> None:
                 conn.execute(SCHEMA)
                 conn.execute(OUTBOX_DDL)
                 conn.commit()
-            print("[library] PostgreSQL schema is ready", flush=True)
+            logger.info("PostgreSQL schema is ready")
             return
         except psycopg.OperationalError as exc:
-            print(f"[library] waiting for PostgreSQL ({attempt}/30): {exc}", flush=True)
+            logger.warning(f"waiting for PostgreSQL ({attempt}/30): {exc}")
             time.sleep(1)
     raise RuntimeError("PostgreSQL is unavailable")

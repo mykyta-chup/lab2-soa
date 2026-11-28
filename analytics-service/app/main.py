@@ -10,6 +10,8 @@ from typing import Any, Literal
 import pika
 import psycopg
 from fastapi import Depends, FastAPI
+from opentelemetry.trace import SpanKind
+from prometheus_client import Counter, Gauge, Histogram
 from pydantic import BaseModel
 
 from app import db
@@ -21,7 +23,8 @@ from common.messaging import (
     connection_parameters,
     declare_topology,
 )
-from common.outbox import OutboxDispatcher, enqueue
+from common.observability import LATENCY_BUCKETS, get_logger, setup_observability, span
+from common.outbox import OutboxDispatcher, enqueue, register_outbox_metrics
 from common.security import require_scope
 
 SERVICE = os.getenv("SERVICE_NAME", "analytics-service")
@@ -32,19 +35,45 @@ CONSUMER = f"{SERVICE}@{INSTANCE}"
 RETRY_PAUSE_SECONDS = 1.0
 
 
-def log(message: str) -> None:
-    print(f"[Analytics] {message}", flush=True)
+logger = get_logger("analytics")
+
+CONSUMED = Counter("consumer_messages_total", "Messages handled by the analytics consumer",
+                   ["service", "event", "result"])
+REPLICATION_LAG = Histogram(
+    "event_replication_lag_seconds",
+    "Time from the event being written to the library outbox until analytics applied it",
+    ["service", "event"], buckets=(0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120),
+)
+CONSUME_DURATION = Histogram("consumer_processing_duration_seconds",
+                             "Time spent applying one message", ["service", "event"],
+                             buckets=LATENCY_BUCKETS)
+_inflight: dict[str, float] = {}
+
+
+def _current_lag() -> float:
+    occurred = _inflight.get("occurred_at")
+    return max(0.0, time.time() - occurred) if occurred else 0.0
+
+
+Gauge("analytics_replication_lag_seconds",
+      "Age of the oldest library event not yet applied by analytics").set_function(_current_lag)
+
+
+def log(message: str, level: str = "info", **fields: Any) -> None:
+    getattr(logger, level)(message, extra={"component": "consumer", **fields})
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    register_outbox_metrics(db.DSN, SERVICE)
     OutboxDispatcher(db.DSN, SERVICE).start()
     threading.Thread(target=_consume, name="analytics-consumer", daemon=True).start()
     yield
 
 
 app = FastAPI(title="Analytics Service", version="2.0.0", lifespan=lifespan)
+setup_observability(app, SERVICE)
 
 
 class ContributeIn(BaseModel):
@@ -116,29 +145,51 @@ def _callback(channel, method, properties, raw: bytes) -> None:
     try:
         body = json.loads(raw)
     except json.JSONDecodeError:
-        log(f"malformed message rejected: {raw[:80]!r}")
+        log(f"malformed message rejected: {raw[:80]!r}", "error")
+        CONSUMED.labels(SERVICE, "unknown", "malformed").inc()
         channel.basic_nack(method.delivery_tag, requeue=False)
         return
 
     message_id = properties.message_id or body.get("message_id") or str(uuid.uuid4())
-    event = body.get("event")
+    event = body.get("event", "unknown")
     delivery = int((properties.headers or {}).get("x-delivery-count", 0)) + 1
+    carrier = {k: v for k, v in (properties.headers or {}).items() if isinstance(v, str)}
+    fields = {"event_type": event, "message_id": message_id, "saga_id": body.get("saga_id"),
+              "delivery": delivery}
+    _inflight["occurred_at"] = body.get("occurred_at") or time.time()
+    started = time.perf_counter()
     try:
-        result = _process(message_id, body)
-    except psycopg.Error as exc:
-        error = getattr(exc.diag, "message_primary", None) or str(exc)
-        log(f"write FAILED for {event} {message_id} '{body.get('title')}' "
-            f"(delivery {delivery}/{DELIVERY_LIMIT + 1}): {error}")
-        time.sleep(RETRY_PAUSE_SECONDS)
-        channel.basic_nack(method.delivery_tag, requeue=True)
-        return
+        with span(f"consume {event}", carrier if "traceparent" in carrier else body.get("trace"), SpanKind.CONSUMER, **{
+            "messaging.system": "rabbitmq",
+            "messaging.source.name": ANALYTICS_QUEUE,
+            "messaging.message.id": message_id,
+            "messaging.rabbitmq.delivery_count": delivery,
+            "saga.id": body.get("saga_id"),
+        }) as current:
+            try:
+                result = _process(message_id, body)
+            except psycopg.Error as exc:
+                error = getattr(exc.diag, "message_primary", None) or str(exc)
+                current.set_attribute("error.message", error)
+                CONSUMED.labels(SERVICE, event, "failed").inc()
+                log(f"write FAILED for {event} {message_id} '{body.get('title')}' "
+                    f"(delivery {delivery}/{DELIVERY_LIMIT + 1}): {error}", "error", **fields)
+                time.sleep(RETRY_PAUSE_SECONDS)
+                channel.basic_nack(method.delivery_tag, requeue=True)
+                return
 
-    if result == "duplicate":
-        log(f"duplicate {event} {message_id} skipped: already in inbox")
-    else:
-        log(f"processed {event} {message_id} '{body.get('title')}'"
-            + (f" saga={body.get('saga_id')}" if body.get("saga_id") else ""))
-    channel.basic_ack(method.delivery_tag)
+            CONSUMED.labels(SERVICE, event, result).inc()
+            CONSUME_DURATION.labels(SERVICE, event).observe(time.perf_counter() - started)
+            if result == "duplicate":
+                log(f"duplicate {event} {message_id} skipped: already in inbox", **fields)
+            else:
+                lag = max(0.0, time.time() - _inflight["occurred_at"])
+                REPLICATION_LAG.labels(SERVICE, event).observe(lag)
+                log(f"processed {event} {message_id} '{body.get('title')}'",
+                    replication_lag_ms=round(lag * 1000, 1), **fields)
+            channel.basic_ack(method.delivery_tag)
+    finally:
+        _inflight.clear()
 
 
 def _consume() -> None:
@@ -152,7 +203,7 @@ def _consume() -> None:
             log(f"waiting for events on '{ANALYTICS_QUEUE}' (delivery limit {DELIVERY_LIMIT})")
             channel.start_consuming()
         except Exception as exc:
-            log(f"broker unavailable, retrying: {exc!r}")
+            log(f"broker unavailable, retrying: {exc!r}", "warning")
             time.sleep(3)
 
 

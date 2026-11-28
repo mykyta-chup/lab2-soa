@@ -5,10 +5,13 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from common.observability import setup_observability
+
 SERVICE = os.getenv("SERVICE_NAME", "metadata-service")
 INSTANCE = socket.gethostname()
 
 app = FastAPI(title="Game Metadata Service", version="1.0.0")
+setup_observability(app, SERVICE)
 
 GAMES: dict[int, dict[str, Any]] = {
     1: {

@@ -6,7 +6,10 @@ from typing import Iterator
 import psycopg
 from psycopg.rows import dict_row
 
+from common.observability import get_logger
 from common.outbox import OUTBOX_DDL
+
+logger = get_logger("analytics.db")
 
 DSN = os.getenv("DATABASE_URL", "postgresql://analytics:analytics@postgres:5432/analytics")
 
@@ -112,9 +115,9 @@ def init_db() -> None:
                 conn.execute(SCHEMA)
                 conn.execute(OUTBOX_DDL)
                 conn.commit()
-            print("[analytics] PostgreSQL schema is ready", flush=True)
+            logger.info("PostgreSQL schema is ready")
             return
         except psycopg.OperationalError as exc:
-            print(f"[analytics] waiting for PostgreSQL ({attempt}/30): {exc}", flush=True)
+            logger.warning(f"waiting for PostgreSQL ({attempt}/30): {exc}")
             time.sleep(1)
     raise RuntimeError("PostgreSQL is unavailable")

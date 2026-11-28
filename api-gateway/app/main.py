@@ -1,5 +1,6 @@
 import os
 import socket
+import time
 from typing import Any
 
 import httpx
@@ -7,10 +8,28 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials
+from prometheus_client import Counter, Histogram
 from pydantic import BaseModel, Field
 
 from app.discovery import next_url
+from common.observability import LATENCY_BUCKETS, get_logger, setup_observability
 from common.security import bearer, verify_token
+
+logger = get_logger("gateway")
+
+UPSTREAM_LATENCY = Histogram(
+    "gateway_upstream_request_duration_seconds",
+    "Latency of calls from the gateway (coordinator) to each service (shard)",
+    ["upstream", "method", "status_class"], buckets=LATENCY_BUCKETS,
+)
+UPSTREAM_ERRORS = Counter(
+    "gateway_upstream_errors_total", "Failed calls from the gateway to a service",
+    ["upstream", "reason"],
+)
+UPSTREAM_ROUTED = Counter(
+    "gateway_routed_requests_total", "Requests routed by the gateway to a concrete instance",
+    ["upstream", "target"],
+)
 
 SERVICE = os.getenv("SERVICE_NAME", "api-gateway")
 INSTANCE = socket.gethostname()
@@ -27,6 +46,7 @@ app = FastAPI(
     title="Game Library Tracker API Gateway",
     version="2.0.0",
 )
+setup_observability(app, SERVICE)
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,7 +54,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
-    expose_headers=["X-Routed-To"],
+    expose_headers=["X-Routed-To", "X-Trace-Id"],
     max_age=600,
 )
 
@@ -91,11 +111,18 @@ async def call_service(
     try:
         base = next_url(service_name)
     except LookupError:
+        UPSTREAM_ERRORS.labels(service_name, "not_registered").inc()
+        logger.error(f"{service_name} is not registered in Consul", extra={"upstream": service_name})
         raise HTTPException(status_code=503, detail=f"{service_name} is not registered in Consul")
     except Exception as exc:
+        UPSTREAM_ERRORS.labels(service_name, "discovery").inc()
         raise HTTPException(status_code=503, detail=f"Discovery failed for {service_name}: {exc}")
 
-    print(f"[gateway] {method} {service_name} -> {base}{path}", flush=True)
+    target = base.removeprefix("http://")
+    UPSTREAM_ROUTED.labels(service_name, target).inc()
+    logger.info(f"{method} {service_name} -> {base}{path}",
+                extra={"upstream": service_name, "target": target})
+    started = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=8) as client:
             response = await client.request(
@@ -106,7 +133,15 @@ async def call_service(
                 headers=headers,
             )
     except httpx.HTTPError as exc:
+        UPSTREAM_LATENCY.labels(service_name, method, "error").observe(time.perf_counter() - started)
+        UPSTREAM_ERRORS.labels(service_name, type(exc).__name__).inc()
+        logger.error(f"{service_name} call failed: {exc!r}",
+                     extra={"upstream": service_name, "target": target})
         raise HTTPException(status_code=502, detail=f"{service_name} call failed: {exc}")
+    UPSTREAM_LATENCY.labels(service_name, method, f"{response.status_code // 100}xx").observe(
+        time.perf_counter() - started)
+    if response.status_code >= 500:
+        UPSTREAM_ERRORS.labels(service_name, f"http_{response.status_code}").inc()
 
     instance = response.headers.get("x-service-instance")
     try:
@@ -353,6 +388,7 @@ async def analytics_stats(headers: dict = Depends(auth_header)):
 
 class LibraryFaultsIn(BaseModel):
     dispatcher_crash_after_publish: bool = False
+    latency_ms: int = Field(default=0, ge=0, le=10000)
 
 
 class AnalyticsFaultIn(BaseModel):

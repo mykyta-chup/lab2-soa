@@ -18,7 +18,10 @@ from common.messaging import (
     dead_letter_reason,
     declare_topology,
 )
+from common.observability import get_logger, inject_context, span
 from common.outbox import enqueue
+from opentelemetry.trace import SpanKind
+from prometheus_client import Counter, Gauge, Histogram
 from psycopg.types.json import Jsonb
 
 SAGA_TYPE = "complete-game"
@@ -27,8 +30,28 @@ SAGA_MESSAGE_TTL_MS = int(os.getenv("SAGA_MESSAGE_TTL_MS", "20000"))
 WATCHDOG_INTERVAL = 1.0
 
 
-def log(message: str) -> None:
-    print(f"[saga] {message}", flush=True)
+logger = get_logger("saga")
+
+SAGA_TRANSITIONS = Counter("saga_transitions_total", "Saga state transitions",
+                           ["saga_type", "from_state", "to_state"])
+SAGA_DURATION = Histogram("saga_duration_seconds", "Time from saga start to a final state",
+                          ["saga_type", "outcome"], buckets=(0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 45, 60))
+SAGA_OPEN = Gauge("saga_open", "Sagas that are not finished yet", ["saga_type"])
+
+
+def _open_sagas() -> float:
+    try:
+        return db.query("SELECT count(*) AS n FROM sagas "
+                        "WHERE state NOT IN ('COMPLETED', 'COMPENSATED')")[0]["n"]
+    except Exception:
+        return float("nan")
+
+
+SAGA_OPEN.labels(SAGA_TYPE).set_function(_open_sagas)
+
+
+def log(message: str, level: str = "info", **fields: Any) -> None:
+    getattr(logger, level)(message, extra={"component": "saga", **fields})
 
 
 def transition(
@@ -53,7 +76,13 @@ def transition(
         "INSERT INTO saga_log (saga_id, from_state, to_state, note) VALUES (%s, %s, %s, %s)",
         (saga_id, from_state, to_state, note),
     )
-    log(f"{saga_id} {from_state} -> {to_state}: {note}")
+    SAGA_TRANSITIONS.labels(SAGA_TYPE, from_state, to_state).inc()
+    if to_state in ("COMPLETED", "COMPENSATED"):
+        cur.execute("SELECT EXTRACT(EPOCH FROM now() - created_at) AS age FROM sagas WHERE saga_id = %s",
+                    (saga_id,))
+        SAGA_DURATION.labels(SAGA_TYPE, to_state).observe(float(cur.fetchone()["age"]))
+    log(f"{saga_id} {from_state} -> {to_state}: {note}", saga_id=str(saga_id),
+        from_state=from_state, to_state=to_state)
     return True
 
 
@@ -88,13 +117,14 @@ def start(
     cur.execute(
         """
         INSERT INTO sagas (saga_id, saga_type, item_id, user_id, state, previous, requested,
-                           deadline_at)
+                           deadline_at, trace)
         VALUES (%s, %s, %s, %s, 'AWAITING_CONSUMER', %s, %s,
-                now() + make_interval(secs => %s))
+                now() + make_interval(secs => %s), %s)
         """,
         (saga_id, SAGA_TYPE, after["id"], after["user_id"], Jsonb(previous), Jsonb(requested),
-         SAGA_TIMEOUT_SECONDS),
+         SAGA_TIMEOUT_SECONDS, Jsonb(inject_context())),
     )
+    SAGA_TRANSITIONS.labels(SAGA_TYPE, "NONE", "AWAITING_CONSUMER").inc()
     cur.execute(
         "INSERT INTO saga_log (saga_id, from_state, to_state, note) VALUES (%s, NULL, %s, %s)",
         (saga_id, "AWAITING_CONSUMER", "rating reserved, item Completing, event in outbox"),
@@ -110,7 +140,7 @@ def start(
         ttl_ms=SAGA_MESSAGE_TTL_MS,
     )
     log(f"{saga_id} started for item {after['id']} ({after['title']}), "
-        f"timeout {SAGA_TIMEOUT_SECONDS}s")
+        f"timeout {SAGA_TIMEOUT_SECONDS}s", saga_id=saga_id, item_id=after["id"])
     return message_id
 
 
@@ -143,7 +173,8 @@ def on_dead_letter(message_id: str, body: dict[str, Any], reason: str, queue: st
             """,
             (message_id, body.get("event"), saga_id, reason, queue, Jsonb(body)),
         )
-        log(f"DLQ <- {body.get('event')} {message_id} reason={reason} queue={queue}")
+        log(f"DLQ <- {body.get('event')} {message_id} reason={reason} queue={queue}", "warning",
+            message_id=message_id, saga_id=saga_id, reason=reason)
         if saga_id:
             transition(cur, saga_id, "AWAITING_CONSUMER", "COMPENSATING",
                        f"message dead-lettered ({reason})", reason=f"dlq:{reason}")
@@ -222,7 +253,8 @@ def _drive(state: str, step) -> None:
             ).fetchall()
             for saga in sagas:
                 try:
-                    with conn.transaction():
+                    with span(f"saga {state.lower()}", saga.get("trace"), saga_id=saga["saga_id"]), \
+                            conn.transaction():
                         with conn.cursor() as cur:
                             step(cur, saga)
                 except ServiceError as exc:
@@ -230,7 +262,8 @@ def _drive(state: str, step) -> None:
                         "UPDATE sagas SET step_attempts = step_attempts + 1 WHERE saga_id = %s",
                         (saga["saga_id"],),
                     )
-                    log(f"{saga['saga_id']} {state} step failed, will retry: {exc}")
+                    log(f"{saga['saga_id']} {state} step failed, will retry: {exc}", "warning",
+                        saga_id=str(saga["saga_id"]))
 
 
 def _expire_timeouts() -> None:
@@ -255,23 +288,32 @@ def watchdog() -> None:
             _drive("CONFIRMING", _confirm)
             _drive("COMPENSATING", _compensate)
         except Exception as exc:
-            log(f"watchdog error: {exc!r}")
+            logger.exception(f"watchdog error: {exc!r}")
         time.sleep(WATCHDOG_INTERVAL)
 
 
 def _handle(channel, method, properties, raw: bytes) -> None:
     try:
         body = json.loads(raw)
-        if method.exchange == LIBRARY_DLX:
-            reason, queue = dead_letter_reason(properties)
-            on_dead_letter(properties.message_id or body.get("message_id"), body, reason, queue)
-        else:
-            on_reply(body)
+        carrier = {k: v for k, v in (properties.headers or {}).items() if isinstance(v, str)}
+        kind = "dead-letter" if method.exchange == LIBRARY_DLX else "reply"
+        with span(f"saga {kind} {body.get('event')}",
+                  carrier if "traceparent" in carrier else body.get("trace"),
+                  SpanKind.CONSUMER, saga_id=body.get("saga_id")):
+            _dispatch(method, properties, body)
         channel.basic_ack(method.delivery_tag)
     except Exception as exc:
-        log(f"handler error, message requeued: {exc!r}")
+        log(f"handler error, message requeued: {exc!r}", "error")
         time.sleep(1)
         channel.basic_nack(method.delivery_tag, requeue=True)
+
+
+def _dispatch(method, properties, body: dict[str, Any]) -> None:
+    if method.exchange == LIBRARY_DLX:
+        reason, queue = dead_letter_reason(properties)
+        on_dead_letter(properties.message_id or body.get("message_id"), body, reason, queue)
+    else:
+        on_reply(body)
 
 
 def listener() -> None:
@@ -286,7 +328,7 @@ def listener() -> None:
             log(f"listening on '{SAGA_REPLY_QUEUE}' and '{LIBRARY_DLQ}'")
             channel.start_consuming()
         except Exception as exc:
-            log(f"broker unavailable for saga listener, retrying: {exc!r}")
+            log(f"broker unavailable for saga listener, retrying: {exc!r}", "warning")
             time.sleep(3)
 
 

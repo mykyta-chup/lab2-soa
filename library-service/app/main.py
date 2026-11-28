@@ -1,3 +1,4 @@
+import asyncio
 import os
 import socket
 import threading
@@ -11,14 +12,16 @@ from pydantic import BaseModel, Field
 from app import db, saga
 from app.clients import ServiceError, call_service
 from common.messaging import LIBRARY_EXCHANGE
-from common.outbox import OutboxDispatcher, enqueue
+from common.observability import get_logger, setup_observability
+from common.outbox import OutboxDispatcher, enqueue, register_outbox_metrics
 from common.security import require_scope
 
 SERVICE = os.getenv("SERVICE_NAME", "library-service")
 INSTANCE = socket.gethostname()
 PRODUCER = f"{SERVICE}@{INSTANCE}"
 
-_faults = {"dispatcher_crash_after_publish": False}
+logger = get_logger("library")
+_faults: dict[str, Any] = {"dispatcher_crash_after_publish": False, "latency_ms": 0}
 _faults_lock = threading.Lock()
 
 
@@ -32,6 +35,7 @@ def _take_crash_fault() -> bool:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    register_outbox_metrics(db.DSN, SERVICE)
     OutboxDispatcher(db.DSN, SERVICE, crash_hook=_take_crash_fault).start()
     saga.start_background()
     yield
@@ -60,6 +64,7 @@ class ContributeIn(BaseModel):
 
 class FaultsIn(BaseModel):
     dispatcher_crash_after_publish: bool = False
+    latency_ms: int = Field(default=0, ge=0, le=10000)
 
 
 def instance_payload(**extra: Any) -> dict[str, Any]:
@@ -129,6 +134,9 @@ def _emit(cur, event_type: str, item: dict[str, Any], **extra: Any) -> str:
 
 @app.middleware("http")
 async def mark_instance(request, call_next):
+    delay = _faults["latency_ms"]
+    if delay and request.url.path.startswith("/library/") and "/faults" not in request.url.path:
+        await asyncio.sleep(delay / 1000)
     response = await call_next(request)
     response.headers["X-Service-Instance"] = INSTANCE
     return response
@@ -250,7 +258,7 @@ def complete_item(item_id: int, body: CompleteIn, user: dict[str, Any] = Depends
         try:
             call_service("rating-service", "POST", f"/ratings/saga/{saga_id}/cancel")
         except ServiceError as exc:
-            print(f"[library] could not cancel rating for {saga_id}: {exc}", flush=True)
+            logger.error(f"could not cancel rating for {saga_id}: {exc}", extra={"saga_id": saga_id})
         raise
 
     return instance_payload(
@@ -319,5 +327,10 @@ def list_dead_letters():
 def set_faults(body: FaultsIn):
     with _faults_lock:
         _faults["dispatcher_crash_after_publish"] = body.dispatcher_crash_after_publish
+        _faults["latency_ms"] = body.latency_ms
         current = dict(_faults)
+    logger.warning(f"fault injection changed: {current}", extra={"faults": current})
     return instance_payload(faults=current)
+
+
+setup_observability(app, SERVICE)

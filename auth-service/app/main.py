@@ -14,6 +14,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
+from common.observability import setup_observability
 from common.security import OIDC_INTERNAL_URL, OIDC_ISSUER, current_claims, token_scopes, verify_token
 
 SERVICE = os.getenv("SERVICE_NAME", "auth-service")
@@ -29,6 +30,7 @@ DEFAULT_SCOPES = os.getenv("OIDC_SCOPES", "openid library:read library:write rat
 LOGIN_TTL_SECONDS = 300
 
 app = FastAPI(title="Auth Service", version="2.0.0")
+setup_observability(app, SERVICE)
 
 _pending: dict[str, dict[str, Any]] = {}
 _pending_lock = threading.Lock()

@@ -5,7 +5,10 @@ import os
 import httpx
 
 from app.discovery import next_url
+from common.observability import get_logger
 from common.security import ServiceToken
+
+logger = get_logger("library.client")
 
 SERVICE_TOKEN = ServiceToken(
     os.getenv("OIDC_CLIENT_ID", "library-service"),
@@ -41,7 +44,8 @@ def call_service(
         except httpx.HTTPError as exc:
             raise ServiceError(503, f"Could not get a service token: {exc!r}")
 
-    print(f"[library] {method} {service_name} -> {url}{path}", flush=True)
+    logger.info(f"{method} {service_name} -> {url}{path}",
+                extra={"upstream": service_name, "upstream_url": f"{url}{path}"})
     try:
         with httpx.Client(timeout=timeout) as client:
             response = client.request(method, f"{url}{path}", json=json_body, headers=headers)
